@@ -1,0 +1,946 @@
+//! The engine: one thread that owns the tray icon, the hook, the triggers
+//! and the list of running macros. The window and the command line talk to
+//! it with [`Cmd`]s; it shares what the window shows through [`Shared`].
+//!
+//! Macros run on threads of their own; snippet expansions run one after
+//! another on a single worker, so that typed text never interleaves.
+
+use crate::backend::Backend;
+use crate::conflicts;
+use crate::expand::Expansion;
+use crate::keys::{parse_chord, parse_sequence, Chord, PressKind};
+use crate::matcher::{Binding, ID_PICKER};
+use crate::model::{Library, Scope, Step};
+use crate::recorder::{self, RecordOptions, Recorded};
+use crate::runlog::{self, Entry, Outcome, RunLog};
+use crate::runner::{perform_expansion, RunError, Runner};
+use crate::startup::Startup;
+use crate::store::Data;
+use crate::triggers::{self, Observation, TriggerState};
+use crate::win::hook::{CaptureKind, Hook, HookCmd, HookConfig, HookMsg};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiRequest {
+    Open(Option<String>),
+    Quit,
+}
+
+pub enum Cmd {
+    /// The window changed settings or the library: save and apply.
+    SetData(Box<Data>),
+    Run { id: u64, trigger: String },
+    StopAll,
+    /// Stops one run (by run id).
+    StopRun(u64),
+    StartRecording,
+    StopRecording,
+    Capture(CaptureKind),
+    CancelCapture,
+    SetEnabled(bool),
+    SetProfile(String),
+    ClearLog,
+    /// Text from a second start or the command line ("run <name>", "open", "quit").
+    Handover(String),
+    Quit,
+}
+
+/// A macro that is running now.
+#[derive(Clone)]
+pub struct RunInfo {
+    pub run_id: u64,
+    pub macro_id: u64,
+    pub name: String,
+    pub trigger: String,
+    pub started: Instant,
+    pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub struct RecorderView {
+    pub recording: bool,
+    pub since: Option<Instant>,
+    /// The last recording, as steps.
+    pub result: Option<Vec<Step>>,
+    pub events: usize,
+}
+
+pub struct Shared {
+    pub data_dir: PathBuf,
+    pub demo: bool,
+    pub elevated: bool,
+    pub data: Mutex<Data>,
+    /// Bumped when the engine changes the data (tray, confirmations), so the window reloads it.
+    pub revision: AtomicU64,
+    pub log: Mutex<RunLog>,
+    pub running: Mutex<Vec<RunInfo>>,
+    pub recorder: Mutex<RecorderView>,
+    pub captured: Mutex<Option<String>>,
+    pub toasts: Mutex<Vec<(String, bool)>>,
+    pub quit: AtomicBool,
+    pub window_open: AtomicBool,
+    pub requests: Mutex<Vec<UiRequest>>,
+    pub waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pub startup: Box<dyn Startup>,
+    /// Whether another program holds a shortcut (conflict check).
+    pub taken: Box<dyn Fn(&Chord) -> bool + Send + Sync>,
+    pub hook_running: AtomicBool,
+}
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    pub fn new(data_dir: PathBuf, data: Data, demo: bool, startup: Box<dyn Startup>) -> Shared {
+        Shared {
+            data_dir,
+            demo,
+            elevated: if demo { false } else { crate::win::system::elevated() },
+            data: Mutex::new(data),
+            revision: AtomicU64::new(1),
+            log: Mutex::new(RunLog::default()),
+            running: Mutex::new(Vec::new()),
+            recorder: Mutex::new(RecorderView::default()),
+            captured: Mutex::new(None),
+            toasts: Mutex::new(Vec::new()),
+            quit: AtomicBool::new(false),
+            window_open: AtomicBool::new(false),
+            requests: Mutex::new(Vec::new()),
+            waker: Mutex::new(None),
+            startup,
+            taken: Box::new(|_| false),
+            hook_running: AtomicBool::new(false),
+        }
+    }
+
+    pub fn wake(&self) {
+        if let Some(w) = lock(&self.waker).as_ref() {
+            w();
+        }
+    }
+
+    pub fn data(&self) -> Data {
+        lock(&self.data).clone()
+    }
+
+    pub fn take_requests(&self) -> Vec<UiRequest> {
+        std::mem::take(&mut *lock(&self.requests))
+    }
+
+    pub fn toast(&self, text: impl Into<String>, error: bool) {
+        lock(&self.toasts).push((text.into(), error));
+        self.wake();
+    }
+
+    pub fn conflicts(&self) -> Vec<conflicts::Conflict> {
+        let d = lock(&self.data);
+        conflicts::find(&d.library, &d.settings, &*self.taken)
+    }
+}
+
+/// Everything that reaches the engine thread.
+pub enum Inbox {
+    Cmd(Cmd),
+    Hook(HookMsg),
+    Done(Box<Done>),
+    Trust(u64),
+    Notify(String, String),
+}
+
+pub struct Done {
+    pub run_id: u64,
+    pub entry: Entry,
+}
+
+/// What the window holds to talk to the engine.
+#[derive(Clone)]
+pub struct Control {
+    tx: Sender<Inbox>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Control {
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(Inbox::Cmd(cmd));
+        (self.wake)();
+    }
+}
+
+/// The hotkeys, snippets and remaps the hook works with.
+pub fn hook_config(d: &Data) -> HookConfig {
+    let lib = &d.library;
+    let s = &d.settings;
+    let mut bindings: Vec<Binding> = Vec::new();
+    for m in lib.active_macros() {
+        for h in m.hotkeys() {
+            if let Some(b) = Binding::parse(m.id, h, &m.scope) {
+                bindings.push(b);
+            }
+        }
+    }
+    if !s.picker_hotkey.trim().is_empty() {
+        if let Ok(chords) = parse_sequence(&s.picker_hotkey) {
+            bindings.push(Binding::new(ID_PICKER, chords, PressKind::Press, false, Scope::default()));
+        }
+    }
+    HookConfig {
+        enabled: s.enabled,
+        hotkeys_on: s.hotkeys_on,
+        snippets_on: s.snippets_on,
+        remaps_on: s.remaps_on,
+        bindings,
+        snippets: lib.active_snippets().map(crate::expand::Entry::from_snippet).collect(),
+        remaps: lib.active_remaps().cloned().collect(),
+        panic: parse_chord(&s.panic_key).ok(),
+        pause_stops: s.pause_stops,
+        toggle: if s.toggle_hotkey.trim().is_empty() {
+            None
+        } else {
+            parse_chord(&s.toggle_hotkey).ok()
+        },
+    }
+}
+
+enum Job {
+    Expand(u64, Expansion),
+    Picker,
+}
+
+pub struct Core {
+    pub shared: Arc<Shared>,
+    backend: Arc<dyn Backend>,
+    tx: Sender<Inbox>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    pub hook: Option<Hook>,
+    triggers: TriggerState,
+    login: bool,
+    next_run: u64,
+    ticks: u64,
+    worker: Sender<Job>,
+    was_locked: bool,
+    pub requests: Option<Sender<UiRequest>>,
+}
+
+impl Core {
+    pub fn new(
+        shared: Arc<Shared>,
+        backend: Arc<dyn Backend>,
+        tx: Sender<Inbox>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        login: bool,
+    ) -> Core {
+        let (jtx, jrx) = channel::<Job>();
+        let wb = backend.clone();
+        let ws = shared.clone();
+        std::thread::Builder::new()
+            .name("macroforge-typing".into())
+            .spawn(move || worker(jrx, wb, ws))
+            .ok();
+        Core {
+            shared,
+            backend,
+            tx,
+            wake,
+            hook: None,
+            triggers: TriggerState::new(),
+            login,
+            next_run: 1,
+            ticks: 0,
+            worker: jtx,
+            was_locked: false,
+            requests: None,
+        }
+    }
+
+    pub fn push_config(&self) {
+        if let Some(h) = &self.hook {
+            let cfg = hook_config(&lock(&self.shared.data));
+            h.send(HookCmd::Config(Box::new(cfg)));
+        }
+    }
+
+    fn save(&self) {
+        if self.shared.demo {
+            return;
+        }
+        let d = self.shared.data();
+        if let Err(e) = d.save(&self.shared.data_dir) {
+            self.shared.toast(format!("Could not save the settings: {e}"), true);
+        }
+    }
+
+    fn changed_by_engine(&self) {
+        self.shared.revision.fetch_add(1, Ordering::SeqCst);
+        self.save();
+        self.push_config();
+        self.shared.wake();
+    }
+
+    fn request_ui(&self, r: UiRequest) {
+        if self.shared.window_open.load(Ordering::SeqCst) {
+            lock(&self.shared.requests).push(r);
+            self.shared.wake();
+        } else if let Some(tx) = &self.requests {
+            let _ = tx.send(r);
+        }
+    }
+
+    /// Starts a macro on a thread of its own.
+    pub fn start_run(&mut self, id: u64, trigger: String, vars: Vec<(String, String)>) {
+        let (m, lib) = {
+            let d = lock(&self.shared.data);
+            (d.library.macro_by_id(id).cloned(), Arc::new(d.library.clone()))
+        };
+        let Some(m) = m else { return };
+        let skip = |core: &Core, why: &str| {
+            core.log(Entry {
+                time: core.backend.now(),
+                name: m.name.clone(),
+                trigger: trigger.clone(),
+                outcome: Outcome::Skipped(why.into()),
+                ms: 0,
+                output: vec![],
+            });
+        };
+        {
+            let mut running = lock(&self.shared.running);
+            let same: Vec<&RunInfo> = running.iter().filter(|r| r.macro_id == id).collect();
+            if !same.is_empty() {
+                match m.overlap {
+                    crate::model::Overlap::Ignore => {
+                        drop(running);
+                        skip(self, "it is still running");
+                        return;
+                    }
+                    crate::model::Overlap::Restart => {
+                        for r in same {
+                            r.cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    crate::model::Overlap::Parallel => {}
+                }
+            }
+            if running.len() >= 16 {
+                drop(running);
+                skip(self, "16 macros are already running");
+                return;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let run_id = self.next_run;
+            self.next_run += 1;
+            running.push(RunInfo {
+                run_id,
+                macro_id: id,
+                name: m.name.clone(),
+                trigger: trigger.clone(),
+                started: Instant::now(),
+                cancel: cancel.clone(),
+            });
+            let b = self.backend.clone();
+            let tx = self.tx.clone();
+            let wake = self.wake.clone();
+            let m2 = m.clone();
+            let trig = trigger.clone();
+            let spawned = std::thread::Builder::new()
+                .name("macroforge-run".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    let mut entry = Entry {
+                        time: b.now(),
+                        name: m2.name.clone(),
+                        trigger: trig,
+                        outcome: Outcome::Done,
+                        ms: 0,
+                        output: vec![],
+                    };
+                    if m2.needs_confirmation() {
+                        let text = format!(
+                            "\"{}\" came from an imported file. Before its first run, check what it will start:\n\n{}\n\nRun it now (and trust it from now on)?",
+                            m2.name,
+                            m2.sensitive_summary().join("\n")
+                        );
+                        if !b.confirm("MacroForge: run an imported macro?", &text) {
+                            entry.outcome = Outcome::Skipped("not confirmed".into());
+                            let _ = tx.send(Inbox::Done(Box::new(Done { run_id, entry })));
+                            wake();
+                            return;
+                        }
+                        let _ = tx.send(Inbox::Trust(m2.id));
+                    }
+                    let mut r = Runner::new(b.clone(), lib, cancel);
+                    for (k, v) in vars {
+                        r.set_var(&k, &v);
+                    }
+                    let res = r.run_macro(&m2);
+                    entry.ms = start.elapsed().as_millis() as u64;
+                    entry.output = r.output.borrow().clone();
+                    entry.outcome = match res {
+                        Ok(()) => Outcome::Done,
+                        Err(RunError::Stopped) => Outcome::Stopped,
+                        Err(e) => Outcome::Failed(e.describe()),
+                    };
+                    let _ = tx.send(Inbox::Done(Box::new(Done { run_id, entry })));
+                    wake();
+                });
+            if spawned.is_err() {
+                running.retain(|r| r.run_id != run_id);
+            }
+        }
+        self.shared.wake();
+    }
+
+    fn log(&self, e: Entry) {
+        let log_runs = lock(&self.shared.data).settings.log_runs;
+        if log_runs && !self.shared.demo {
+            runlog::append_file(&self.shared.data_dir, &e);
+        }
+        lock(&self.shared.log).push(e);
+        self.shared.wake();
+    }
+
+    /// Opens the snippet picker (tray menu).
+    pub fn handle_picker(&mut self) {
+        let _ = self.worker.send(Job::Picker);
+    }
+
+    pub fn stop_all(&mut self) {
+        for r in lock(&self.shared.running).iter() {
+            r.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn panic(&mut self) {
+        let n = lock(&self.shared.running).len();
+        self.stop_all();
+        if !self.shared.demo {
+            crate::win::input::release_modifiers();
+        }
+        if n > 0 {
+            self.shared.toast(format!("Stopped {n} macro{}", if n == 1 { "" } else { "s" }), false);
+        }
+    }
+
+    fn finish_recording(&mut self, events: Vec<Recorded>) {
+        let opts = {
+            let d = lock(&self.shared.data);
+            RecordOptions {
+                mouse_moves: d.settings.record_mouse_moves,
+                timing: d.settings.record_timing,
+            }
+        };
+        let steps = recorder::tidy(recorder::to_steps(&events, &opts));
+        {
+            let mut r = lock(&self.shared.recorder);
+            r.recording = false;
+            r.since = None;
+            r.events = events.len();
+            r.result = Some(steps);
+        }
+        self.request_ui(UiRequest::Open(Some("recorder".into())));
+        self.shared.wake();
+    }
+
+    /// Handles one message. Returns false to quit.
+    pub fn handle(&mut self, msg: Inbox) -> bool {
+        match msg {
+            Inbox::Cmd(c) => return self.command(c),
+            Inbox::Hook(h) => self.hook_msg(h),
+            Inbox::Done(d) => {
+                lock(&self.shared.running).retain(|r| r.run_id != d.run_id);
+                let failed = matches!(d.entry.outcome, Outcome::Failed(_));
+                let notify = lock(&self.shared.data).settings.notify_errors;
+                if failed && notify {
+                    self.backend.notify(&format!("{} failed", d.entry.name), &d.entry.outcome.label());
+                }
+                // A macro that changed the clipboard must not set off clipboard triggers.
+                self.triggers.accept_clipboard(self.backend.clipboard_seq());
+                self.log(d.entry);
+            }
+            Inbox::Trust(id) => {
+                {
+                    let mut d = lock(&self.shared.data);
+                    if let Some(m) = d.library.macros.iter_mut().find(|m| m.id == id) {
+                        m.trusted = true;
+                    }
+                }
+                self.changed_by_engine();
+            }
+            Inbox::Notify(t, x) => self.backend.notify(&t, &x),
+        }
+        true
+    }
+
+    fn hook_msg(&mut self, h: HookMsg) {
+        match h {
+            HookMsg::Fire(id) => {
+                let trigger = {
+                    let d = lock(&self.shared.data);
+                    d.library
+                        .macro_by_id(id)
+                        .and_then(|m| m.hotkeys().next().map(|h| h.describe()))
+                        .unwrap_or_else(|| "Hotkey".into())
+                };
+                self.start_run(id, trigger, vec![]);
+            }
+            HookMsg::Expand(id, x) => {
+                let _ = self.worker.send(Job::Expand(id, x));
+            }
+            HookMsg::Picker => {
+                let _ = self.worker.send(Job::Picker);
+            }
+            HookMsg::Panic => self.panic(),
+            HookMsg::Toggle => {
+                let on = {
+                    let mut d = lock(&self.shared.data);
+                    d.settings.enabled = !d.settings.enabled;
+                    d.settings.enabled
+                };
+                self.changed_by_engine();
+                self.backend.notify("MacroForge", if on { "MacroForge is on." } else { "MacroForge is paused." });
+            }
+            HookMsg::Captured(s) => {
+                *lock(&self.shared.captured) = Some(s);
+                self.shared.wake();
+            }
+            HookMsg::Recorded(ev) => self.finish_recording(ev),
+        }
+    }
+
+    fn command(&mut self, c: Cmd) -> bool {
+        match c {
+            Cmd::SetData(d) => {
+                let old_startup = lock(&self.shared.data).settings.start_with_windows;
+                if d.settings.start_with_windows != old_startup {
+                    if let Err(e) = self.shared.startup.set(d.settings.start_with_windows) {
+                        self.shared.toast(format!("Could not change the start-with-Windows entry: {e}"), true);
+                    }
+                }
+                *lock(&self.shared.data) = *d;
+                self.save();
+                self.push_config();
+            }
+            Cmd::Run { id, trigger } => self.start_run(id, trigger, vec![]),
+            Cmd::StopAll => self.stop_all(),
+            Cmd::StopRun(run_id) => {
+                for r in lock(&self.shared.running).iter().filter(|r| r.run_id == run_id) {
+                    r.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            Cmd::StartRecording => {
+                let moves = lock(&self.shared.data).settings.record_mouse_moves;
+                {
+                    let mut r = lock(&self.shared.recorder);
+                    r.recording = true;
+                    r.since = Some(Instant::now());
+                    r.result = None;
+                }
+                match &self.hook {
+                    Some(h) => h.send(HookCmd::StartRecording { moves }),
+                    None => {}
+                }
+                self.shared.wake();
+            }
+            Cmd::StopRecording => match &self.hook {
+                Some(h) => h.send(HookCmd::StopRecording),
+                None => {
+                    // No hook (demo): an invented recording.
+                    let ev = crate::demo::recording();
+                    self.finish_recording(ev);
+                }
+            },
+            Cmd::Capture(k) => {
+                *lock(&self.shared.captured) = None;
+                if let Some(h) = &self.hook {
+                    h.send(HookCmd::Capture(k));
+                }
+            }
+            Cmd::CancelCapture => {
+                if let Some(h) = &self.hook {
+                    h.send(HookCmd::CancelCapture);
+                }
+            }
+            Cmd::SetEnabled(on) => {
+                lock(&self.shared.data).settings.enabled = on;
+                self.changed_by_engine();
+            }
+            Cmd::SetProfile(name) => {
+                lock(&self.shared.data).library.active_profile = name;
+                self.changed_by_engine();
+            }
+            Cmd::ClearLog => {
+                lock(&self.shared.log).clear();
+                self.shared.wake();
+            }
+            Cmd::Handover(text) => return self.handover(&text),
+            Cmd::Quit => {
+                self.stop_all();
+                return false;
+            }
+        }
+        true
+    }
+
+    fn handover(&mut self, text: &str) -> bool {
+        let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
+        match verb {
+            "run" => {
+                let id = lock(&self.shared.data).library.macro_by_name(rest).map(|m| m.id);
+                match id {
+                    Some(id) => self.start_run(id, "Command line".into(), vec![]),
+                    None => self.backend.notify("MacroForge", &format!("There is no macro called \"{rest}\".")),
+                }
+            }
+            "stop" => self.panic(),
+            "open" => self.request_ui(UiRequest::Open((!rest.is_empty()).then(|| rest.to_string()))),
+            "quit" => {
+                self.request_ui(UiRequest::Quit);
+                self.shared.quit.store(true, Ordering::SeqCst);
+                self.stop_all();
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Looks at the PC and starts macros whose triggers fired. Called twice a second.
+    pub fn tick(&mut self, real: bool) {
+        self.ticks += 1;
+        if real {
+            let locked = crate::win::system::session_locked();
+            if self.was_locked && !locked {
+                if let Some(h) = &self.hook {
+                    h.send(HookCmd::Reset);
+                }
+            }
+            self.was_locked = locked;
+        }
+        let (enabled, lib): (bool, Library) = {
+            let d = lock(&self.shared.data);
+            (d.settings.enabled && d.settings.triggers_on, d.library.clone())
+        };
+        if !enabled {
+            return;
+        }
+        let active: Vec<&crate::model::Macro> = lib.active_macros().collect();
+        let needs = triggers::needs(active.iter().copied());
+        let has_login = active.iter().any(|m| m.triggers.iter().any(|t| matches!(t, crate::model::Trigger::Login)));
+        if !needs.any() && !has_login {
+            return;
+        }
+        let slow = self.ticks % 4 == 1;
+        let mut obs = Observation {
+            now: Some(self.backend.now()),
+            ..Default::default()
+        };
+        if real {
+            if needs.processes {
+                obs.processes = Some(crate::win::system::processes());
+            }
+            if needs.front {
+                obs.front = Some(crate::win::windows::foreground_app().1);
+            }
+            if needs.idle {
+                obs.idle_secs = crate::win::system::idle_seconds();
+            }
+            if needs.drives && (slow || self.ticks == 1) {
+                obs.drives = Some(crate::win::system::drives());
+            }
+            if needs.network && (slow || self.ticks == 1) {
+                obs.net_up = Some(crate::win::system::network_up());
+            }
+            if needs.folders && (slow || self.ticks == 1) {
+                for f in triggers::watched_folders(active.iter().copied()) {
+                    let path = crate::win::real::expand_env(&f);
+                    if let Ok(rd) = std::fs::read_dir(&path) {
+                        let names = rd
+                            .filter_map(|e| e.ok())
+                            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                            .take(20_000)
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect();
+                        obs.folders.insert(f, names);
+                    }
+                }
+            }
+        }
+        if needs.clipboard {
+            obs.clipboard_seq = Some(self.backend.clipboard_seq());
+        }
+        let fired = self.triggers.update(&obs, active.iter().copied(), self.login);
+        for f in fired {
+            self.start_run(f.macro_id, f.trigger, f.vars);
+        }
+    }
+}
+
+/// Runs expansions and the picker one after another.
+fn worker(rx: Receiver<Job>, b: Arc<dyn Backend>, shared: Arc<Shared>) {
+    while let Ok(job) = rx.recv() {
+        let lib = lock(&shared.data).library.clone();
+        match job {
+            Job::Expand(id, x) => {
+                if let Some(s) = lib.snippets.iter().find(|s| s.id == id) {
+                    if let Err(e) = perform_expansion(b.as_ref(), &lib, s, &x) {
+                        shared.toast(format!("Snippet {}: {e}", s.abbr), true);
+                    }
+                }
+            }
+            Job::Picker => {
+                let mut list: Vec<&crate::model::Snippet> = lib.active_snippets().collect();
+                list.sort_by_key(|s| s.abbr.to_lowercase());
+                let items: Vec<String> = list
+                    .iter()
+                    .map(|s| {
+                        let preview: String = s.text.replace(['\r', '\n'], " ").chars().take(60).collect();
+                        if s.label.is_empty() {
+                            format!("{}    {preview}", s.abbr)
+                        } else {
+                            format!("{}    {}  —  {preview}", s.abbr, s.label)
+                        }
+                    })
+                    .collect();
+                if items.is_empty() || shared.demo {
+                    continue;
+                }
+                if let Some(i) = crate::win::dialogs::pick("Insert a snippet", items) {
+                    let s = list[i];
+                    let x = Expansion {
+                        id: s.id,
+                        erase: 0,
+                        delimiter: None,
+                        case: crate::expand::CaseStyle::AsIs,
+                    };
+                    if let Err(e) = perform_expansion(b.as_ref(), &lib, s, &x) {
+                        shared.toast(format!("Snippet {}: {e}", s.abbr), true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The running engine, as seen from the main thread.
+pub struct Engine {
+    control: Control,
+    join: Option<std::thread::JoinHandle<()>>,
+    requests: Receiver<UiRequest>,
+}
+
+impl Engine {
+    /// Starts the engine. `real`: hook, tray and triggers on the real PC;
+    /// otherwise (demo, tests) the same logic without touching the system.
+    pub fn start(shared: Arc<Shared>, backend: Arc<dyn Backend>, real: bool, login: bool) -> Engine {
+        let (tx, rx) = channel::<Inbox>();
+        let (req_tx, req_rx) = channel::<UiRequest>();
+        let window_slot = Arc::new(AtomicU64::new(0));
+        let slot = window_slot.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let w = slot.load(Ordering::SeqCst);
+            if w != 0 {
+                crate::service::post_wake(w as isize);
+            }
+        });
+        let control = Control { tx: tx.clone(), wake: wake.clone() };
+        let join = std::thread::Builder::new()
+            .name("macroforge-engine".into())
+            .spawn(move || {
+                let mut core = Core::new(shared, backend, tx.clone(), wake.clone(), login);
+                core.requests = Some(req_tx);
+                if real {
+                    crate::service::run(core, rx, tx, window_slot);
+                } else {
+                    run_headless(core, rx);
+                }
+            })
+            .ok();
+        Engine {
+            control,
+            join,
+            requests: req_rx,
+        }
+    }
+
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    /// Blocks until something asks for the window (tray, second start, hotkey).
+    pub fn wait_request(&self) -> UiRequest {
+        self.requests.recv().unwrap_or(UiRequest::Quit)
+    }
+
+    pub fn stop(mut self) {
+        self.control.send(Cmd::Quit);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn run_headless(mut core: Core, rx: Receiver<Inbox>) {
+    let mut last_tick = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(msg) => {
+                if !core.handle(msg) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if last_tick.elapsed() >= Duration::from_millis(500) {
+            last_tick = Instant::now();
+            core.tick(false);
+        }
+    }
+    core.stop_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeBackend;
+    use crate::model::{Macro, Trigger};
+    use crate::startup::DryRun;
+    use crate::store::Settings;
+
+    fn shared_with(lib: Library) -> Arc<Shared> {
+        let data = Data {
+            version: 1,
+            settings: Settings::default(),
+            library: lib,
+        };
+        Arc::new(Shared::new(std::env::temp_dir(), data, true, Box::new(DryRun::default())))
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) -> bool {
+        for _ in 0..200 {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn runs_macros_logs_and_stops() {
+        let mut lib = Library::default();
+        let mut m = Macro::new(1, "Hello");
+        m.steps.push(Step::TypeText {
+            text: "hi".into(),
+            method: crate::model::TypeMethod::Type,
+        });
+        lib.macros.push(m);
+        let mut slow = Macro::new(2, "Slow");
+        // The pretend clock does not really wait: repeat until stopped instead.
+        slow.repeat = 0;
+        slow.steps.push(Step::Wait { ms: 1000 });
+        lib.macros.push(slow);
+        let shared = shared_with(lib);
+        let fake = Arc::new(FakeBackend::new());
+        let engine = Engine::start(shared.clone(), fake.clone(), false, false);
+        let c = engine.control();
+        c.send(Cmd::Run { id: 1, trigger: "test".into() });
+        assert!(wait_for(|| lock(&shared.log).entries.len() == 1));
+        assert_eq!(fake.text(), "hi");
+        assert_eq!(lock(&shared.log).entries[0].outcome, Outcome::Done);
+        c.send(Cmd::Run { id: 2, trigger: "test".into() });
+        assert!(wait_for(|| lock(&shared.running).len() == 1));
+        // A second start while it runs is skipped.
+        c.send(Cmd::Run { id: 2, trigger: "again".into() });
+        assert!(wait_for(|| lock(&shared.log).entries.len() == 2));
+        assert!(matches!(lock(&shared.log).entries[0].outcome, Outcome::Skipped(_)));
+        c.send(Cmd::StopAll);
+        assert!(wait_for(|| lock(&shared.running).is_empty()));
+        assert!(wait_for(|| lock(&shared.log).entries.len() == 3));
+        assert_eq!(lock(&shared.log).entries[0].outcome, Outcome::Stopped);
+        engine.stop();
+    }
+
+    #[test]
+    fn imported_macros_ask_first_and_are_trusted_after() {
+        let mut lib = Library::default();
+        let mut m = Macro::new(1, "Imported");
+        m.trusted = false;
+        m.steps.push(Step::RunCommand {
+            command: "echo hi".into(),
+            visible: false,
+            wait: true,
+            output_var: String::new(),
+        });
+        lib.macros.push(m);
+        let shared = shared_with(lib);
+        let fake = Arc::new(FakeBackend::new());
+        fake.state().confirm = false;
+        let engine = Engine::start(shared.clone(), fake.clone(), false, false);
+        let c = engine.control();
+        c.send(Cmd::Run { id: 1, trigger: "t".into() });
+        assert!(wait_for(|| lock(&shared.log).entries.len() == 1));
+        assert!(matches!(lock(&shared.log).entries[0].outcome, Outcome::Skipped(_)));
+        assert!(!fake.log().iter().any(|l| l.starts_with("run:")), "declined: nothing ran");
+        fake.state().confirm = true;
+        c.send(Cmd::Run { id: 1, trigger: "t".into() });
+        assert!(wait_for(|| lock(&shared.log).entries.len() == 2));
+        assert!(fake.log().iter().any(|l| l == "run:echo hi [wait]"));
+        assert!(wait_for(|| lock(&shared.data).library.macros[0].trusted));
+        engine.stop();
+    }
+
+    #[test]
+    fn startup_goes_through_the_dry_run_and_handover_runs_by_name() {
+        let mut lib = Library::default();
+        let mut m = Macro::new(7, "Greet");
+        m.steps.push(Step::TypeText {
+            text: "سڵاو".into(),
+            method: crate::model::TypeMethod::Type,
+        });
+        lib.macros.push(m);
+        let shared = shared_with(lib);
+        let fake = Arc::new(FakeBackend::new());
+        let engine = Engine::start(shared.clone(), fake.clone(), false, false);
+        let c = engine.control();
+        let mut d = shared.data();
+        d.settings.start_with_windows = true;
+        c.send(Cmd::SetData(Box::new(d)));
+        assert!(wait_for(|| shared.startup.enabled()));
+        c.send(Cmd::Handover("run greet".into()));
+        assert!(wait_for(|| fake.text() == "سڵاو"));
+        engine.stop();
+    }
+
+    #[test]
+    fn hook_config_from_data() {
+        let mut lib = Library::default();
+        let mut m = Macro::new(1, "x");
+        m.triggers.push(Trigger::Hotkey {
+            hotkey: crate::keys::Hotkey::new("Ctrl+Alt+X"),
+        });
+        lib.macros.push(m);
+        let mut off = Macro::new(2, "off");
+        off.enabled = false;
+        off.triggers.push(Trigger::Hotkey {
+            hotkey: crate::keys::Hotkey::new("Ctrl+Alt+Y"),
+        });
+        lib.macros.push(off);
+        lib.snippets.push(crate::model::Snippet::new(3, ";a", "A"));
+        let d = Data {
+            version: 1,
+            settings: Settings::default(),
+            library: lib,
+        };
+        let cfg = hook_config(&d);
+        assert_eq!(cfg.bindings.len(), 2, "the macro and the picker");
+        assert!(cfg.bindings.iter().any(|b| b.id == ID_PICKER));
+        assert_eq!(cfg.snippets.len(), 1);
+        assert!(cfg.panic.is_some());
+        assert!(cfg.toggle.is_none());
+    }
+}
