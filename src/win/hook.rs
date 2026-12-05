@@ -91,6 +91,10 @@ struct State {
     remapper: Remapper,
     out: Sender<HookMsg>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Stops the running macros at once, from this thread: the engine thread
+    /// may be busy (a tray menu is open, a network folder is slow) and the
+    /// stop key must not wait for it.
+    on_panic: Arc<dyn Fn() + Send + Sync>,
     keystate: [u8; 256],
     fg: isize,
     app: AppInfo,
@@ -111,6 +115,7 @@ struct Act {
     sends: Vec<(Event, usize)>,
     msgs: Vec<HookMsg>,
     mask: bool,
+    stop: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 thread_local! {
@@ -229,6 +234,7 @@ impl State {
     }
 
     fn panic(&mut self, act: &mut Act) {
+        act.stop = Some(self.on_panic.clone());
         act.msgs.push(HookMsg::Panic);
         for k in self.remapper.held_targets() {
             act.sends.push((Event::up(k), MAGIC_SEND));
@@ -400,6 +406,18 @@ impl State {
                 return act;
             }
         }
+        // The release of a remapped key goes to its target even when remaps
+        // were switched off or MacroForge was paused while it was held:
+        // otherwise the target (say Ctrl) would stay down.
+        if !down && !from_remap && self.remapper.is_held(key) {
+            if let Some(out) = self.remapper.on_event(ev, &self.app) {
+                for e in &out {
+                    act.sends.push((*e, MAGIC_REMAP));
+                }
+                act.suppress = true;
+                return act;
+            }
+        }
         if self.capture.is_some() {
             self.set_keystate(vk, down);
             self.on_capture(key, down, &mut act);
@@ -483,10 +501,19 @@ impl State {
                 return act;
             }
         }
+        let ev = Event { key, down };
+        if !down && !injected && self.remapper.is_held(key) {
+            if let Some(out) = self.remapper.on_event(ev, &self.app) {
+                for e in &out {
+                    act.sends.push((*e, MAGIC_REMAP));
+                }
+                act.suppress = true;
+                return act;
+            }
+        }
         if !self.cfg.enabled {
             return act;
         }
-        let ev = Event { key, down };
         if self.cfg.remaps_on && !injected && self.remapper.uses_mouse() {
             if down {
                 self.refresh_app(now());
@@ -524,11 +551,15 @@ impl State {
         b || self.recording.is_some()
             || self.capture.is_some()
             || (self.cfg.enabled && self.cfg.remaps_on && self.remapper.uses_mouse())
+            || self.remapper.holds_mouse()
             || (self.cfg.enabled && self.cfg.snippets_on && !self.expander.is_empty())
     }
 }
 
 fn finish(act: Act, out: &Sender<HookMsg>, wake: &Arc<dyn Fn() + Send + Sync>) {
+    if let Some(stop) = &act.stop {
+        stop();
+    }
     if act.mask {
         input::mask();
     }
@@ -610,13 +641,19 @@ pub struct Hook {
 
 impl Hook {
     /// Starts the thread with the hooks. `wake` is called after messages were sent on `out`.
-    pub fn start(config: HookConfig, out: Sender<HookMsg>, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Hook> {
+    /// `on_panic` is called on the hook thread when the stop key is pressed.
+    pub fn start(
+        config: HookConfig,
+        out: Sender<HookMsg>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        on_panic: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Hook> {
         let cmds: Arc<Mutex<Vec<HookCmd>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let thread_cmds = cmds.clone();
         let join = std::thread::Builder::new()
             .name("macroforge-hook".into())
-            .spawn(move || run(config, out, wake, thread_cmds, tx))
+            .spawn(move || run(config, out, wake, on_panic, thread_cmds, tx))
             .ok()?;
         let thread_id = rx.recv_timeout(std::time::Duration::from_secs(5)).ok()?;
         Some(Hook {
@@ -688,6 +725,7 @@ fn run(
     config: HookConfig,
     out: Sender<HookMsg>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    on_panic: Arc<dyn Fn() + Send + Sync>,
     cmds: Arc<Mutex<Vec<HookCmd>>>,
     ready: std::sync::mpsc::Sender<u32>,
 ) {
@@ -707,6 +745,7 @@ fn run(
             remapper: Remapper::default(),
             out,
             wake,
+            on_panic,
             keystate,
             fg: 0,
             app: AppInfo::default(),
@@ -860,5 +899,97 @@ mod tests {
         assert!(!is_navigation(0x41));
         assert!(is_system(ID_PICKER));
         assert!(!is_system(42));
+    }
+
+    /// A hook state without the hooks: the decisions only, nothing is sent.
+    fn state(cfg: HookConfig) -> (State, std::sync::mpsc::Receiver<HookMsg>, Arc<std::sync::atomic::AtomicUsize>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s2 = stops.clone();
+        let mut st = State {
+            cfg: HookConfig::default(),
+            matcher: Matcher::default(),
+            expander: Expander::default(),
+            remapper: Remapper::default(),
+            out: tx,
+            wake: Arc::new(|| {}),
+            on_panic: Arc::new(move || {
+                s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            keystate: [0; 256],
+            fg: 0,
+            app: AppInfo::default(),
+            title_at: 0,
+            swallow_up: Vec::new(),
+            recording: None,
+            capture: None,
+            pending_high: None,
+            last_kb_tick: 0,
+            kb_hook: None,
+            mouse_hook: None,
+        };
+        apply_config(&mut st, cfg);
+        (st, rx, stops)
+    }
+
+    #[test]
+    fn the_stop_key_stops_macros_without_waiting_for_the_engine() {
+        let cfg = HookConfig {
+            enabled: false,
+            panic: crate::keys::parse_chord("Ctrl+Alt+Esc").ok(),
+            pause_stops: true,
+            ..Default::default()
+        };
+        let (mut st, rx, stops) = state(cfg);
+        let act = st.on_key(0x13, 0x45, 0, 0, true);
+        assert!(act.suppress);
+        assert!(act.msgs.contains(&HookMsg::Panic));
+        // The macros are told to stop on the hook thread itself.
+        let out = st.out.clone();
+        let wake = st.wake.clone();
+        finish(act, &out, &wake);
+        assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rx.try_recv(), Ok(HookMsg::Panic));
+        // An ordinary key does not.
+        let act = st.on_key(0x41, 0x1E, 0, 0, true);
+        assert!(act.stop.is_none());
+    }
+
+    #[test]
+    fn a_remapped_key_is_released_after_pausing_or_switching_remaps_off() {
+        let remap = Remap {
+            id: 1,
+            from: Key::Vk(0x14),
+            to: crate::model::RemapTo::Key(Key::Vk(0xA2)),
+            enabled: true,
+            scope: Default::default(),
+            note: String::new(),
+        };
+        let cfg = HookConfig {
+            enabled: true,
+            remaps_on: true,
+            remaps: vec![remap],
+            ..Default::default()
+        };
+        for change in 0..2 {
+            let (mut st, _rx, _) = state(cfg.clone());
+            let act = st.on_key(0x14, 0x3A, 0, 0, true);
+            assert!(act.suppress);
+            assert_eq!(act.sends, vec![(Event::down(Key::Vk(0xA2)), MAGIC_REMAP)]);
+            // CapsLock (now Ctrl) is held while MacroForge is paused, or remaps are switched off.
+            let mut off = cfg.clone();
+            if change == 0 {
+                off.enabled = false;
+            } else {
+                off.remaps_on = false;
+            }
+            apply_config(&mut st, off);
+            let act = st.on_key(0x14, 0x3A, 0, 0, false);
+            assert!(act.suppress, "case {change}");
+            assert_eq!(act.sends, vec![(Event::up(Key::Vk(0xA2)), MAGIC_REMAP)], "case {change}: Ctrl is let go");
+            // After that the key is no longer remapped.
+            let act = st.on_key(0x14, 0x3A, 0, 0, true);
+            assert!(act.sends.is_empty() && !act.suppress);
+        }
     }
 }

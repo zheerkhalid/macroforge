@@ -233,7 +233,7 @@ fn scenario() -> bool {
         pause_stops: false,
         toggle: None,
     };
-    let hook = Hook::start(cfg, tx, Arc::new(|| {})).expect("the hook thread starts");
+    let hook = Hook::start(cfg, tx, Arc::new(|| {}), Arc::new(|| {})).expect("the hook thread starts");
     std::thread::sleep(Duration::from_millis(200));
     let backend = macroforge::win::real::RealBackend::new(Arc::new(|_: &str, _: &str| {}));
     focus_edit();

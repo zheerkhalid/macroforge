@@ -22,7 +22,7 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No admin" src="https://img.shields.io/badge/admin-not%20needed-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-110%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-118%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -50,7 +50,7 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
 > - a mouse click
 > - the fill-in dialog
 >
-> The tray icon, the `--run` handover and the run log were checked by starting the real program. The other actions (window steps, picture search, triggers such as USB drives and the network) are covered by `--selftest` and 109 unit tests against a pretend PC, not yet by everyday use. Reports are welcome.
+> The tray icon, the `--run` handover and the run log were checked by starting the real program. The other actions (window steps, picture search, triggers such as USB drives and the network) are covered by `--selftest` and 117 unit tests against a pretend PC, not yet by everyday use. Reports are welcome.
 
 ## ✨ Features
 

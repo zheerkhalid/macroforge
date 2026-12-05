@@ -914,8 +914,12 @@ impl Runner {
                     vars: self.vars.clone(),
                     cancel: self.cancel.clone(),
                     output: self.output.clone(),
+                    held: Rc::new(RefCell::new(self.held.clone())),
                 };
-                if let Err(e) = crate::script::run(code, &ctx) {
+                let res = crate::script::run(code, &ctx);
+                // Keys the script held stay known, so they are released when the macro ends.
+                self.held = ctx.held.borrow().clone();
+                if let Err(e) = res {
                     self.check()?;
                     return Err(fail(e));
                 }
@@ -1270,6 +1274,30 @@ mod tests {
         assert!(res.is_err());
         let log = fake.log();
         assert_eq!(log.last().unwrap(), "up:LShift");
+    }
+
+    #[test]
+    fn keys_a_script_holds_are_released_when_the_macro_ends() {
+        // A script that holds Shift and then fails (or simply forgets key_up)
+        // must not leave Shift stuck down.
+        let (fake, res, _) = run(vec![Step::Script {
+            code: "key_down(\"LShift\"); key_down(\"LCtrl\"); key_up(\"LCtrl\"); throw \"oops\";".into(),
+        }]);
+        assert!(res.is_err());
+        assert!(fake.state().held.is_empty(), "{:?}", fake.log());
+        assert_eq!(fake.log().last().unwrap(), "up:LShift");
+        // A key held by a Key Down step and let go by a script is not released twice.
+        let (fake, res, _) = run(vec![
+            Step::Key {
+                key: Key::Vk(0xA0),
+                dir: KeyDir::Down,
+            },
+            Step::Script {
+                code: "key_up(\"LShift\");".into(),
+            },
+        ]);
+        assert!(res.is_ok());
+        assert_eq!(fake.log().iter().filter(|l| *l == "up:LShift").count(), 1);
     }
 
     #[test]

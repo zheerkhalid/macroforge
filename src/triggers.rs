@@ -25,6 +25,9 @@ pub struct Observation {
     pub net_up: Option<bool>,
     /// Folder (as written in the trigger) -> file names in it.
     pub folders: HashMap<String, BTreeSet<String>>,
+    /// Watched folders that could not be read this time (removed, a drive
+    /// taken out): when they come back, their files are not "new".
+    pub gone_folders: Vec<String>,
 }
 
 /// A macro to start, with variables describing what happened.
@@ -139,6 +142,9 @@ pub struct TriggerState {
     folders: HashMap<String, BTreeSet<String>>,
     last_minute: Option<(i32, u32, u32, u32)>,
     every_last: HashMap<(u64, usize), NaiveDateTime>,
+    /// The day and time each clock trigger last fired: when the clock is
+    /// put back (daylight saving ends), the same time does not fire twice.
+    schedule_fired: HashMap<(u64, usize), (chrono::NaiveDate, u32, u32)>,
     idle_fired: HashSet<(u64, usize)>,
 }
 
@@ -222,13 +228,22 @@ impl TriggerState {
                         let Some((h, mi)) = parse_time(time) else { continue };
                         let day = now.weekday().num_days_from_monday();
                         if now.hour() == h && now.minute() == mi && days & (1 << day) != 0 {
-                            fire(&mut out, m, t, vec![]);
+                            let stamp = (now.date(), h, mi);
+                            if self.schedule_fired.insert((m.id, idx), stamp) != Some(stamp) {
+                                fire(&mut out, m, t, vec![]);
+                            }
                         }
                     }
                     Trigger::Every { minutes } => {
                         let Some(now) = obs.now else { continue };
                         let key = (m.id, idx);
                         let last = *self.every_last.entry(key).or_insert(now);
+                        if now < last {
+                            // The clock was put back (daylight saving ended, or by
+                            // hand): count from now instead of waiting it out.
+                            self.every_last.insert(key, now);
+                            continue;
+                        }
                         let every = (*minutes).max(1) as i64 * 60;
                         if (now - last).num_seconds() >= every {
                             self.every_last.insert(key, now);
@@ -303,6 +318,9 @@ impl TriggerState {
         }
         for (k, v) in &obs.folders {
             self.folders.insert(k.clone(), v.clone());
+        }
+        for k in &obs.gone_folders {
+            self.folders.remove(k);
         }
         if minute.is_some() {
             self.last_minute = minute;
@@ -417,6 +435,64 @@ mod tests {
         st.accept_clipboard(12);
         o.clipboard_seq = Some(12);
         assert!(st.update(&o, &ms, true).is_empty(), "MacroForge's own change is ignored");
+    }
+
+    #[test]
+    fn clock_put_back_neither_stalls_nor_repeats() {
+        let ms = vec![
+            mac(1, Trigger::Schedule { time: "01:30".into(), days: 0b111_1111 }),
+            mac(2, Trigger::Every { minutes: 5 }),
+        ];
+        let mut st = TriggerState::new();
+        let obs = |t: NaiveDateTime| Observation {
+            now: Some(t),
+            ..Default::default()
+        };
+        st.update(&obs(at(1, 29, 0)), &ms, false);
+        let f = st.update(&obs(at(1, 30, 0)), &ms, false);
+        assert_eq!(f.iter().map(|f| f.macro_id).collect::<Vec<_>>(), vec![1]);
+        st.update(&obs(at(1, 59, 59)), &ms, false);
+        // Daylight saving ends: 02:00 becomes 01:00 again.
+        let f = st.update(&obs(at(1, 0, 0)), &ms, false);
+        assert!(f.is_empty());
+        let f = st.update(&obs(at(1, 30, 0)), &ms, false);
+        assert!(f.iter().all(|f| f.macro_id != 1), "01:30 does not fire twice in one night");
+        // "Every 5 minutes" keeps going after the clock went back, not an hour later.
+        let f = st.update(&obs(at(1, 35, 1)), &ms, false);
+        assert_eq!(f.iter().map(|f| f.macro_id).collect::<Vec<_>>(), vec![2]);
+        // The next day 01:30 fires again.
+        let next = at(1, 30, 0) + chrono::Duration::days(1);
+        let f = st.update(&obs(next), &ms, false);
+        assert!(f.iter().any(|f| f.macro_id == 1));
+    }
+
+    #[test]
+    fn a_folder_that_comes_back_does_not_fire_for_its_old_files() {
+        let ms = vec![mac(1, Trigger::FileCreated { folder: "E:\\Scans".into(), pattern: "*".into() })];
+        let mut st = TriggerState::new();
+        let files = |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| s.to_string()).collect() };
+        let mut o = Observation::default();
+        o.folders.insert("E:\\Scans".into(), files(&["a.png"]));
+        st.update(&o, &ms, false);
+        // The drive is taken out: the folder cannot be read.
+        let gone = Observation {
+            gone_folders: vec!["E:\\Scans".into()],
+            ..Default::default()
+        };
+        assert!(st.update(&gone, &ms, false).is_empty());
+        // Another drive with the same letter, holding 300 old files, is put in.
+        let many: Vec<String> = (0..300).map(|i| format!("old{i}.png")).collect();
+        let mut o = Observation::default();
+        o.folders.insert("E:\\Scans".into(), many.iter().cloned().collect());
+        assert!(st.update(&o, &ms, false).is_empty(), "the files already there are not new");
+        // A file that really is new fires.
+        let mut more: BTreeSet<String> = many.iter().cloned().collect();
+        more.insert("new.png".into());
+        let mut o = Observation::default();
+        o.folders.insert("E:\\Scans".into(), more);
+        let f = st.update(&o, &ms, false);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].vars[1].1, "new.png");
     }
 
     #[test]

@@ -958,7 +958,7 @@ impl Trigger {
                 if pattern.trim().is_empty() {
                     format!("When a file appears in {folder}")
                 } else {
-                    format!("When a {pattern} file appears in {folder}")
+                    format!("When a file like {pattern} appears in {folder}")
                 }
             }
         }
@@ -1293,6 +1293,57 @@ impl Library {
 
     pub fn macro_by_id(&self, id: u64) -> Option<&Macro> {
         self.macros.iter().find(|m| m.id == id)
+    }
+
+    /// The macro and every macro it runs ("Run another macro" steps,
+    /// followed through the whole chain), each once.
+    pub fn macro_and_callees<'a>(&'a self, m: &'a Macro) -> Vec<&'a Macro> {
+        let mut out: Vec<&Macro> = vec![m];
+        let mut i = 0;
+        while i < out.len() {
+            let names: Vec<&str> = out[i]
+                .steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::RunMacro { name } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for n in names {
+                if let Some(c) = self.macro_by_name(n) {
+                    if !out.iter().any(|x| std::ptr::eq(*x, c)) {
+                        out.push(c);
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The imported, not yet confirmed macros that running `m` would start
+    /// commands, programs or scripts from: `m` itself and any macro it runs.
+    pub fn needing_confirmation<'a>(&'a self, m: &'a Macro) -> Vec<&'a Macro> {
+        self.macro_and_callees(m)
+            .into_iter()
+            .filter(|x| x.needs_confirmation())
+            .collect()
+    }
+
+    /// What running `m` would start, for the confirmation question; steps
+    /// from other macros it runs are named after their macro.
+    pub fn confirmation_summary(&self, m: &Macro) -> Vec<String> {
+        let mut lines = Vec::new();
+        for x in self.needing_confirmation(m) {
+            for line in x.sensitive_summary() {
+                if x.id == m.id {
+                    lines.push(line);
+                } else {
+                    lines.push(format!("{line}  (in \"{}\")", x.name));
+                }
+            }
+        }
+        lines
     }
 
     /// Every folder name in use, sorted, the main folder ("") first.

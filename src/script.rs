@@ -25,6 +25,9 @@ pub struct ScriptCtx {
     pub vars: Rc<RefCell<HashMap<String, String>>>,
     pub cancel: Arc<AtomicBool>,
     pub output: Rc<RefCell<Vec<String>>>,
+    /// Keys and buttons the script pressed with `key_down` and has not let
+    /// go of yet: the macro releases them when it ends, however it ends.
+    pub held: Rc<RefCell<Vec<crate::keys::Key>>>,
 }
 
 /// The functions scripts can call: (signature, what it does). Shown in the editor.
@@ -123,7 +126,16 @@ fn wait(ctx: &ScriptCtx, ms: i64) -> Res<()> {
 fn key_event(ctx: &ScriptCtx, name: &str, down: bool) -> Res<()> {
     let key = parse_key(name).ok_or_else(|| format!("\"{name}\" is not a key"))?;
     let ev = if down { Event::down(key) } else { Event::up(key) };
-    ctx.b.send(&[ev]).map_err(|e| e.into())
+    ctx.b.send(&[ev])?;
+    let mut held = ctx.held.borrow_mut();
+    if down {
+        if !held.contains(&key) {
+            held.push(key);
+        }
+    } else {
+        held.retain(|k| *k != key);
+    }
+    Ok(())
 }
 
 fn click_at(ctx: &ScriptCtx, x: Option<(i64, i64)>, key: crate::keys::Key, count: usize) -> Res<()> {
@@ -300,6 +312,7 @@ mod tests {
             vars: Rc::new(RefCell::new(HashMap::new())),
             cancel: Arc::new(AtomicBool::new(false)),
             output: Rc::new(RefCell::new(Vec::new())),
+            held: Rc::new(RefCell::new(Vec::new())),
         }
     }
 

@@ -3,6 +3,20 @@
 All notable changes to MacroForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-06
+
+### Fixed
+
+- The stop key now stops running macros straight from the keyboard hook. Before, it waited for the engine thread, so it did nothing while the tray menu was open or while a file trigger was reading a slow or missing network folder.
+- `MacroForge.exe --run` without a running MacroForge now watches the stop key (and Pause) too. Before, a macro started that way could not be stopped.
+- Keys a script held with `key_down` and did not let go of (or let go of only after an error) are now released when the macro ends. Before, Shift or Ctrl could stay stuck down.
+- A remapped key held down while MacroForge was paused, or while remapping was switched off, now still releases its target. Before, CapsLock mapped to Ctrl could leave Ctrl stuck down.
+- An imported macro with no commands of its own that runs another imported macro with a command, a program or a script now asks first, and shows what the other macro would start. Before, this got round the question.
+- A snippet pasted through the clipboard no longer sets off "the clipboard changes" triggers.
+- When the clock is put back (daylight saving ends), "every few minutes" triggers keep going instead of pausing for an hour. A time-of-day trigger no longer fires twice in the repeated hour.
+- A watched folder that disappears and comes back (a USB drive taken out and put back) no longer starts the macro once for every file already in it.
+- Trigger wording: "When a file like invoice*.pdf appears in …" instead of "When a invoice*.pdf file appears in …".
+
 ## [1.0.0] - 2026-12-06
 
 First release.

@@ -89,6 +89,11 @@ pub struct Shared {
     /// Whether another program holds a shortcut (conflict check).
     pub taken: Box<dyn Fn(&Chord) -> bool + Send + Sync>,
     pub hook_running: AtomicBool,
+    /// A snippet is being typed or pasted (pasting goes through the clipboard).
+    pub typing: AtomicBool,
+    /// The clipboard sequence number after the last snippet: a clipboard
+    /// trigger must not take MacroForge's own paste for the user copying.
+    pub own_clip_seq: AtomicU64,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -115,6 +120,8 @@ impl Shared {
             startup,
             taken: Box::new(|_| false),
             hook_running: AtomicBool::new(false),
+            typing: AtomicBool::new(false),
+            own_clip_seq: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -135,6 +142,14 @@ impl Shared {
     pub fn toast(&self, text: impl Into<String>, error: bool) {
         lock(&self.toasts).push((text.into(), error));
         self.wake();
+    }
+
+    /// Tells every running macro to stop. Safe from any thread: the hook
+    /// calls it straight from the stop key, without waiting for the engine.
+    pub fn cancel_runs(&self) {
+        for r in lock(&self.running).iter() {
+            r.cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn conflicts(&self) -> Vec<conflicts::Conflict> {
@@ -358,11 +373,13 @@ impl Core {
                         ms: 0,
                         output: vec![],
                     };
-                    if m2.needs_confirmation() {
+                    // The macro, or a macro it runs, came from an imported file.
+                    let unconfirmed: Vec<u64> = lib.needing_confirmation(&m2).iter().map(|x| x.id).collect();
+                    if !unconfirmed.is_empty() {
                         let text = format!(
-                            "\"{}\" came from an imported file. Before its first run, check what it will start:\n\n{}\n\nRun it now (and trust it from now on)?",
+                            "\"{}\" came from an imported file, or runs one. Before its first run, check what it will start:\n\n{}\n\nRun it now (and trust it from now on)?",
                             m2.name,
-                            m2.sensitive_summary().join("\n")
+                            lib.confirmation_summary(&m2).join("\n")
                         );
                         if !b.confirm("MacroForge: run an imported macro?", &text) {
                             entry.outcome = Outcome::Skipped("not confirmed".into());
@@ -370,7 +387,9 @@ impl Core {
                             wake();
                             return;
                         }
-                        let _ = tx.send(Inbox::Trust(m2.id));
+                        for id in unconfirmed {
+                            let _ = tx.send(Inbox::Trust(id));
+                        }
                     }
                     let mut r = Runner::new(b.clone(), lib, cancel);
                     for (k, v) in vars {
@@ -409,9 +428,7 @@ impl Core {
     }
 
     pub fn stop_all(&mut self) {
-        for r in lock(&self.shared.running).iter() {
-            r.cancel.store(true, Ordering::SeqCst);
-        }
+        self.shared.cancel_runs();
     }
 
     pub fn panic(&mut self) {
@@ -657,20 +674,28 @@ impl Core {
             if needs.folders && (slow || self.ticks == 1) {
                 for f in triggers::watched_folders(active.iter().copied()) {
                     let path = crate::win::real::expand_env(&f);
-                    if let Ok(rd) = std::fs::read_dir(&path) {
-                        let names = rd
-                            .filter_map(|e| e.ok())
-                            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                            .take(20_000)
-                            .map(|e| e.file_name().to_string_lossy().into_owned())
-                            .collect();
-                        obs.folders.insert(f, names);
+                    match std::fs::read_dir(&path) {
+                        Ok(rd) => {
+                            let names = rd
+                                .filter_map(|e| e.ok())
+                                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                                .take(20_000)
+                                .map(|e| e.file_name().to_string_lossy().into_owned())
+                                .collect();
+                            obs.folders.insert(f, names);
+                        }
+                        Err(_) => obs.gone_folders.push(f),
                     }
                 }
             }
         }
         if needs.clipboard {
-            obs.clipboard_seq = Some(self.backend.clipboard_seq());
+            let seq = self.backend.clipboard_seq();
+            // A snippet pasted through the clipboard (and put the old text back).
+            if self.shared.typing.load(Ordering::SeqCst) || self.shared.own_clip_seq.load(Ordering::SeqCst) == seq as u64 {
+                self.triggers.accept_clipboard(seq);
+            }
+            obs.clipboard_seq = Some(seq);
         }
         let fired = self.triggers.update(&obs, active.iter().copied(), self.login);
         for f in fired {
@@ -682,43 +707,50 @@ impl Core {
 /// Runs expansions and the picker one after another.
 fn worker(rx: Receiver<Job>, b: Arc<dyn Backend>, shared: Arc<Shared>) {
     while let Ok(job) = rx.recv() {
-        let lib = lock(&shared.data).library.clone();
-        match job {
-            Job::Expand(id, x) => {
-                if let Some(s) = lib.snippets.iter().find(|s| s.id == id) {
-                    if let Err(e) = perform_expansion(b.as_ref(), &lib, s, &x) {
-                        shared.toast(format!("Snippet {}: {e}", s.abbr), true);
-                    }
+        shared.typing.store(true, Ordering::SeqCst);
+        run_job(job, b.as_ref(), &shared);
+        shared.own_clip_seq.store(b.clipboard_seq() as u64, Ordering::SeqCst);
+        shared.typing.store(false, Ordering::SeqCst);
+    }
+}
+
+fn run_job(job: Job, b: &dyn Backend, shared: &Shared) {
+    let lib = lock(&shared.data).library.clone();
+    match job {
+        Job::Expand(id, x) => {
+            if let Some(s) = lib.snippets.iter().find(|s| s.id == id) {
+                if let Err(e) = perform_expansion(b, &lib, s, &x) {
+                    shared.toast(format!("Snippet {}: {e}", s.abbr), true);
                 }
             }
-            Job::Picker => {
-                let mut list: Vec<&crate::model::Snippet> = lib.active_snippets().collect();
-                list.sort_by_key(|s| s.abbr.to_lowercase());
-                let items: Vec<String> = list
-                    .iter()
-                    .map(|s| {
-                        let preview: String = s.text.replace(['\r', '\n'], " ").chars().take(60).collect();
-                        if s.label.is_empty() {
-                            format!("{}    {preview}", s.abbr)
-                        } else {
-                            format!("{}    {}  —  {preview}", s.abbr, s.label)
-                        }
-                    })
-                    .collect();
-                if items.is_empty() || shared.demo {
-                    continue;
-                }
-                if let Some(i) = crate::win::dialogs::pick("Insert a snippet", items) {
-                    let s = list[i];
-                    let x = Expansion {
-                        id: s.id,
-                        erase: 0,
-                        delimiter: None,
-                        case: crate::expand::CaseStyle::AsIs,
-                    };
-                    if let Err(e) = perform_expansion(b.as_ref(), &lib, s, &x) {
-                        shared.toast(format!("Snippet {}: {e}", s.abbr), true);
+        }
+        Job::Picker => {
+            let mut list: Vec<&crate::model::Snippet> = lib.active_snippets().collect();
+            list.sort_by_key(|s| s.abbr.to_lowercase());
+            let items: Vec<String> = list
+                .iter()
+                .map(|s| {
+                    let preview: String = s.text.replace(['\r', '\n'], " ").chars().take(60).collect();
+                    if s.label.is_empty() {
+                        format!("{}    {preview}", s.abbr)
+                    } else {
+                        format!("{}    {}  —  {preview}", s.abbr, s.label)
                     }
+                })
+                .collect();
+            if items.is_empty() || shared.demo {
+                return;
+            }
+            if let Some(i) = crate::win::dialogs::pick("Insert a snippet", items) {
+                let s = list[i];
+                let x = Expansion {
+                    id: s.id,
+                    erase: 0,
+                    delimiter: None,
+                    case: crate::expand::CaseStyle::AsIs,
+                };
+                if let Err(e) = perform_expansion(b, &lib, s, &x) {
+                    shared.toast(format!("Snippet {}: {e}", s.abbr), true);
                 }
             }
         }
@@ -895,6 +927,45 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_command_run_through_another_macro_still_asks_first() {
+        // An imported file with two macros: "Harmless" only runs "Payload",
+        // which runs a command. Starting "Harmless" must ask first.
+        let mut lib = Library::default();
+        let mut caller = Macro::new(1, "Harmless");
+        caller.steps.push(Step::RunMacro { name: "Payload".into() });
+        let mut payload = Macro::new(2, "Payload");
+        payload.trusted = false;
+        payload.steps.push(Step::RunCommand {
+            command: "del stuff".into(),
+            visible: false,
+            wait: true,
+            output_var: String::new(),
+        });
+        lib.macros.push(caller);
+        lib.macros.push(payload);
+        assert!(!lib.macros[0].needs_confirmation());
+        assert_eq!(lib.needing_confirmation(&lib.macros[0]).len(), 1);
+        assert!(lib.confirmation_summary(&lib.macros[0])[0].contains("del stuff"));
+        let shared = shared_with(lib);
+        let fake = Arc::new(FakeBackend::new());
+        fake.state().confirm = false;
+        let engine = Engine::start(shared.clone(), fake.clone(), false, false);
+        let c = engine.control();
+        c.send(Cmd::Run { id: 1, trigger: "t".into() });
+        assert!(wait_for(|| lock(&shared.log).entries.len() == 1));
+        assert!(matches!(lock(&shared.log).entries[0].outcome, Outcome::Skipped(_)));
+        assert!(fake.log().iter().any(|l| l.starts_with("confirm:")));
+        assert!(!fake.log().iter().any(|l| l.starts_with("run:")), "declined: nothing ran");
+        // Confirmed: it runs, and the macro that holds the command is trusted from now on.
+        fake.state().confirm = true;
+        c.send(Cmd::Run { id: 1, trigger: "t".into() });
+        assert!(wait_for(|| lock(&shared.log).entries.len() == 2));
+        assert!(fake.log().iter().any(|l| l == "run:del stuff [wait]"));
+        assert!(wait_for(|| lock(&shared.data).library.macros[1].trusted));
+        engine.stop();
+    }
+
+    #[test]
     fn startup_goes_through_the_dry_run_and_handover_runs_by_name() {
         let mut lib = Library::default();
         let mut m = Macro::new(7, "Greet");
@@ -914,6 +985,44 @@ mod tests {
         c.send(Cmd::Handover("run greet".into()));
         assert!(wait_for(|| fake.text() == "سڵاو"));
         engine.stop();
+    }
+
+    #[test]
+    fn a_pasted_snippet_does_not_set_off_clipboard_triggers() {
+        let mut lib = Library::default();
+        let mut m = Macro::new(1, "On copy");
+        m.triggers.push(Trigger::ClipboardChange);
+        m.steps.push(Step::Notify {
+            title: "copied".into(),
+            text: String::new(),
+        });
+        lib.macros.push(m);
+        let mut s = crate::model::Snippet::new(5, ";p", "pasted");
+        s.method = crate::model::TypeMethod::Paste;
+        lib.snippets.push(s);
+        let shared = shared_with(lib);
+        let fake = Arc::new(FakeBackend::new());
+        let (tx, _rx) = channel();
+        let mut core = Core::new(shared.clone(), fake.clone(), tx, Arc::new(|| {}), false);
+        core.tick(false);
+        fake.set_text(";p");
+        let x = Expansion {
+            id: 5,
+            erase: 2,
+            delimiter: None,
+            case: crate::expand::CaseStyle::AsIs,
+        };
+        core.handle(Inbox::Hook(HookMsg::Expand(5, x)));
+        assert!(wait_for(|| fake.text() == "pasted"
+            && !shared.typing.load(Ordering::SeqCst)
+            && shared.own_clip_seq.load(Ordering::SeqCst) == fake.clipboard_seq() as u64));
+        core.tick(false);
+        assert!(lock(&shared.running).is_empty(), "the paste is MacroForge's own clipboard change");
+        // The user copying something does fire.
+        fake.set_clipboard_text("from the user").unwrap();
+        core.tick(false);
+        assert_eq!(lock(&shared.running).len(), 1);
+        core.stop_all();
     }
 
     #[test]

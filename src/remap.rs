@@ -135,6 +135,19 @@ impl Remapper {
         }
     }
 
+    /// Whether this key was pressed through a remap and not released yet:
+    /// its release must still go to the target, even if remaps were switched
+    /// off or MacroForge was paused in between.
+    pub fn is_held(&self, key: Key) -> bool {
+        self.active.contains_key(&key)
+    }
+
+    /// Whether a mouse button is held through a remap (the mouse hook must
+    /// stay to see its release).
+    pub fn holds_mouse(&self) -> bool {
+        self.active.keys().any(|k| k.is_mouse())
+    }
+
     /// The keys currently held down through a remap (released on panic).
     pub fn held_targets(&self) -> Vec<Key> {
         self.active

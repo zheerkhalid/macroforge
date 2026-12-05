@@ -1,6 +1,6 @@
 [package]
 name = "macroforge"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Automation for Windows: hotkeys, text expansion, key remapping, mouse and keyboard macros and triggers, with a visual editor"
 authors = ["Zheer Khalid (https://zheer.dev)"]
