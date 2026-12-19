@@ -141,7 +141,7 @@ pub fn key_matches(bound: Key, actual: Key) -> bool {
         return true;
     }
     match (bound, actual) {
-        (Key::Vk(b @ (0x10 | 0x11 | 0x12)), Key::Vk(a)) => modifier_of_vk(b) == modifier_of_vk(a),
+        (Key::Vk(b @ (0x10..=0x12)), Key::Vk(a)) => modifier_of_vk(b) == modifier_of_vk(a),
         _ => false,
     }
 }

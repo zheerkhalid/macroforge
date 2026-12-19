@@ -24,7 +24,7 @@ impl HotkeysPage {
             let list = conflicts::find(&data.library, &data.settings, &taken);
             self.cache = Some((gen, list));
         }
-        &self.cache.as_ref().map(|c| c.1.as_slice()).unwrap_or(&[])
+        self.cache.as_ref().map(|c| c.1.as_slice()).unwrap_or(&[])
     }
 
     pub fn conflict_count(&mut self, data: &Data, gen: u64, shared: &Shared) -> usize {

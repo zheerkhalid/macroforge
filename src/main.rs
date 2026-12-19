@@ -107,13 +107,13 @@ fn main() -> eframe::Result<()> {
     // One MacroForge per user session: a second start opens the first one's window.
     let Some(_instance) = macroforge::win::single_instance("MacroForge.Instance") else {
         let view = value("--view").unwrap_or_default();
-        macroforge::service::send_text(&format!("open {view}").trim().to_string());
+        macroforge::service::send_text(format!("open {view}").trim());
         return Ok(());
     };
 
     let data = Data::load(&data_dir);
     let mut shared = Shared::new(data_dir.clone(), data, false, Box::new(macroforge::startup::Registry::default()));
-    shared.taken = Box::new(|c| macroforge::win::registered_elsewhere(c));
+    shared.taken = Box::new(macroforge::win::registered_elsewhere);
     let shared = Arc::new(shared);
     // The installer may have added the start-with-Windows entry: the switch
     // follows it. When the switch is on, the entry is refreshed (the program

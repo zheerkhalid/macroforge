@@ -89,7 +89,7 @@ fn open_window() -> std::thread::JoinHandle<()> {
             400,
             28,
             main,
-            HMENU(1 as *mut _),
+            HMENU(std::ptr::without_provenance_mut(1)), // control id 1
             HINSTANCE(module.0),
             None,
         )

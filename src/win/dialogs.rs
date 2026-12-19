@@ -153,6 +153,7 @@ impl Form {
         (v as f32 * self.s) as i32
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn child(&self, class: PCWSTR, text: &str, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, id: usize, x: i32, y: i32, w: i32, h: i32) -> HWND {
         let t = wide(text);
         // SAFETY: a child control of our own window.

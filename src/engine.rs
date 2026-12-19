@@ -556,10 +556,7 @@ impl Core {
                     r.since = Some(Instant::now());
                     r.result = None;
                 }
-                match &self.hook {
-                    Some(h) => h.send(HookCmd::StartRecording { moves }),
-                    None => {}
-                }
+                if let Some(h) = &self.hook { h.send(HookCmd::StartRecording { moves }) }
                 self.shared.wake();
             }
             Cmd::StopRecording => match &self.hook {
