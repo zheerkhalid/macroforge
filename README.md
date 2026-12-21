@@ -52,7 +52,7 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
 >
 > **New in 1.1.0, not tested yet on a real Copilot keyboard:** the Copilot key remap and the PowerToys import. The key events of the Copilot key (Win+Shift+F23: press, key repeat, release in any order, Shift held by hand, Ctrl+C while it is held) are checked by unit tests against the remapping logic and the hook's decisions, and the import by tests with sample PowerToys files. Reports are welcome.
 >
-> The tray icon, the `--run` handover and the run log were checked by starting the real program. The other actions (window steps, picture search, triggers such as USB drives and the network) are covered by `--selftest` and 135 unit tests against a pretend PC, not yet by everyday use. Reports are welcome.
+> The tray icon, the `--run` handover and the run log were checked by starting the real program. The other actions (window steps, picture search, triggers such as USB drives and the network) are covered by `--selftest` and 146 unit tests against a pretend PC, not yet by everyday use. Reports are welcome.
 
 ## ✨ Features
 
@@ -143,7 +143,7 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
 ### 🔒 Small and private
 - No network requests, no telemetry, no account
 - Runs with normal user rights
-- Profiles (Work, Gaming…), a master switch, a run log
+- Profiles (Work, Gaming…), a master switch, a run log of macros, snippets and remaps (names only, never typed text)
 - Import and export as JSON
 - Tray icon, start with Windows, dark and light themes
 - One EXE; the C runtime is linked in

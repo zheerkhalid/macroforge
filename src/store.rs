@@ -39,6 +39,8 @@ pub struct Settings {
     pub notify_errors: bool,
     /// Keep a list of runs (names and results only, never typed text).
     pub log_runs: bool,
+    /// Also log remap use (the remap's own keys and how often, never other keys).
+    pub log_remaps: bool,
     pub record_mouse_moves: bool,
     pub record_timing: bool,
 }
@@ -60,6 +62,7 @@ impl Default for Settings {
             close_to_tray: true,
             notify_errors: true,
             log_runs: true,
+            log_remaps: true,
             record_mouse_moves: false,
             record_timing: true,
         }
@@ -346,6 +349,20 @@ mod tests {
         assert!(m.enabled && m.trusted);
         assert_eq!(m.repeat, 1);
         assert_eq!(d.library.active_profile, "Everything");
+        // 1.1.0 files have no "log_remaps": remap use is logged.
+        assert!(d.settings.log_runs && d.settings.log_remaps);
+    }
+
+    #[test]
+    fn the_remap_log_setting_round_trips() {
+        let dir = temp_dir("logremaps");
+        let mut d = Data::load(&dir);
+        d.settings.log_remaps = false;
+        d.save(&dir).unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(text.contains("\"log_remaps\": false"), "{text}");
+        assert!(!Data::load(&dir).settings.log_remaps);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

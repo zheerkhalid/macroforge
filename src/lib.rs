@@ -21,6 +21,7 @@ pub mod startup;
 pub mod store;
 pub mod template;
 pub mod triggers;
+pub mod usage;
 pub mod ui;
 pub mod demo;
 pub mod engine;

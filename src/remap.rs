@@ -45,6 +45,7 @@ impl Target {
 
 #[derive(Clone, Debug)]
 struct Entry {
+    id: u64,
     from: RemapFrom,
     to: Target,
     scope: Scope,
@@ -69,6 +70,9 @@ pub struct Remapper {
     /// shortcut remap let go of them for its target. Their real release is
     /// kept from the apps.
     hidden: Vec<u16>,
+    /// The remap whose source was just pressed (a new press, not an
+    /// auto-repeat), for the log. Taken by the hook after each event.
+    fired: Option<u64>,
 }
 
 /// The events that press a shortcut once: modifiers down, keys, modifiers up.
@@ -128,6 +132,7 @@ impl Remapper {
                     RemapTo::Disabled => Target::Off,
                 };
                 Some(Entry {
+                    id: r.id,
                     from: r.from,
                     to,
                     scope: r.scope.clone(),
@@ -204,6 +209,7 @@ impl Remapper {
         };
         let target = entry.to.clone();
         let mods = entry.from.mods;
+        self.fired = Some(entry.id);
         let mut out = Vec::new();
         if mods != 0 {
             out.extend(self.hide_modifiers(mods));
@@ -282,12 +288,18 @@ impl Remapper {
             .collect()
     }
 
+    /// The remap that a new press (not an auto-repeat) just went through, once.
+    pub fn take_fired(&mut self) -> Option<u64> {
+        self.fired.take()
+    }
+
     /// Forgets everything held (after the stop key, or when the PC is
     /// unlocked: keys let go of on the lock screen are never seen).
     pub fn reset(&mut self) {
         self.active.clear();
         self.hidden.clear();
         self.physical.clear();
+        self.fired = None;
     }
 }
 
@@ -313,6 +325,25 @@ mod tests {
 
     fn app(exe: &str) -> AppInfo {
         AppInfo::new(exe, "")
+    }
+
+    #[test]
+    fn only_a_new_press_counts_as_a_use() {
+        let mut r = Remapper::new(&[remap(4, CAPS, RemapTo::Key(LCTRL))]);
+        let a = app("x.exe");
+        r.on_event(Event::down(CAPS), &a);
+        assert_eq!(r.take_fired(), Some(4));
+        assert_eq!(r.take_fired(), None, "taken once");
+        // Auto-repeat and release are not new uses.
+        r.on_event(Event::down(CAPS), &a);
+        r.on_event(Event::down(CAPS), &a);
+        r.on_event(Event::up(CAPS), &a);
+        assert_eq!(r.take_fired(), None);
+        // Other keys are never reported.
+        r.on_event(Event::down(Key::Vk(0x41)), &a);
+        assert_eq!(r.take_fired(), None);
+        r.on_event(Event::down(CAPS), &a);
+        assert_eq!(r.take_fired(), Some(4));
     }
 
     #[test]

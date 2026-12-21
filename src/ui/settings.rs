@@ -95,7 +95,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 switch(ui, &mut s.close_to_tray, &mut changed)
             });
             widgets::setting_row(ui, "Tell me when a macro fails", "A notification with the step and the reason", |ui| switch(ui, &mut s.notify_errors, &mut changed));
-            widgets::setting_row(ui, "Keep a run log", "Names and results only, never typed text", |ui| switch(ui, &mut s.log_runs, &mut changed));
+            widgets::setting_row(ui, "Keep a run log", "Macros and snippets by name and result, never typed text", |ui| switch(ui, &mut s.log_runs, &mut changed));
+            let log_runs = s.log_runs;
+            widgets::setting_row(ui, "Log remap use", "Which remap was pressed and how often, never other keys", |ui| {
+                if widgets::toggle(ui, s.log_remaps && log_runs, log_runs).clicked() {
+                    s.log_remaps = !s.log_remaps;
+                    changed = true;
+                }
+            });
         });
         ui.add_space(widgets::GAP);
 

@@ -3,6 +3,19 @@
 All notable changes to MacroForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-21
+
+### Fixed
+
+- **Remaps now show up in the Run log.** A remap press is logged with the remap's own keys, such as "Copilot key → LCtrl", started by "Remap". Presses less than a minute apart are counted in one line that is updated in place ("used 14 times", with the first and last time); key repeat while the key is held does not count. The hook only notes the remap's id in a fixed, lock-free ring (no waiting, no allocation while Windows waits for it); the engine writes the log.
+- **Snippet expansions now show up in the Run log** the same way, by the snippet's name and abbreviation only, never by the text it expands to. A cancelled fill-in form is logged as not run, a failure with its reason. Expansions from the snippet picker are marked as such.
+- The log also notes when remaps are turned off or on (in Settings, by pausing MacroForge from the window, the tray or the on/off shortcut).
+
+### Added
+
+- Settings: **Log remap use** (on by default), next to "Keep a run log". Remap use is logged only when both are on. Files from 1.1.0 load with it on.
+- Run log page: a filter for **All / Macros / Snippets / Remaps**, next to the existing "Problems" filter. Long failure reasons are shortened in the list (the whole text is in the tooltip) so the Took column stays in view.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

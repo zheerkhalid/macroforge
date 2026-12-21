@@ -16,6 +16,7 @@ use crate::matcher::{Binding, Decision, Event, Matcher, ID_PICKER};
 use crate::model::{AppInfo, Remap};
 use crate::recorder::{RecEvent, Recorded};
 use crate::remap::Remapper;
+use crate::usage::UsageRing;
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -89,6 +90,8 @@ struct State {
     matcher: Matcher,
     expander: Expander,
     remapper: Remapper,
+    /// Remap use for the log: a fixed ring of atomics, never waits.
+    uses: Arc<UsageRing>,
     out: Sender<HookMsg>,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Stops the running macros at once, from this thread: the engine thread
@@ -369,6 +372,26 @@ impl State {
     }
 
     fn on_key(&mut self, vk: u32, scan: u32, flags: u32, extra: usize, down: bool) -> Act {
+        let act = self.decide_key(vk, scan, flags, extra, down);
+        self.note_use();
+        act
+    }
+
+    fn on_mouse(&mut self, msg: u32, info: &MSLLHOOKSTRUCT) -> Act {
+        let act = self.decide_mouse(msg, info);
+        self.note_use();
+        act
+    }
+
+    /// Notes a remap that was just pressed (a new press, not a repeat) for
+    /// the log: the remap's id only, into the ring; no waiting, no allocation.
+    fn note_use(&mut self) {
+        if let Some(id) = self.remapper.take_fired() {
+            self.uses.push(id);
+        }
+    }
+
+    fn decide_key(&mut self, vk: u32, scan: u32, flags: u32, extra: usize, down: bool) -> Act {
         let mut act = Act::default();
         let injected = flags & LLKHF_INJECTED.0 != 0;
         if injected && extra == MAGIC_SEND {
@@ -467,7 +490,7 @@ impl State {
         act
     }
 
-    fn on_mouse(&mut self, msg: u32, info: &MSLLHOOKSTRUCT) -> Act {
+    fn decide_mouse(&mut self, msg: u32, info: &MSLLHOOKSTRUCT) -> Act {
         let mut act = Act::default();
         let injected = info.flags & 0x1 != 0;
         if injected && info.dwExtraInfo == MAGIC_SEND {
@@ -652,13 +675,14 @@ impl Hook {
         out: Sender<HookMsg>,
         wake: Arc<dyn Fn() + Send + Sync>,
         on_panic: Arc<dyn Fn() + Send + Sync>,
+        uses: Arc<UsageRing>,
     ) -> Option<Hook> {
         let cmds: Arc<Mutex<Vec<HookCmd>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let thread_cmds = cmds.clone();
         let join = std::thread::Builder::new()
             .name("macroforge-hook".into())
-            .spawn(move || run(config, out, wake, on_panic, thread_cmds, tx))
+            .spawn(move || run(config, out, wake, on_panic, uses, thread_cmds, tx))
             .ok()?;
         let thread_id = rx.recv_timeout(std::time::Duration::from_secs(5)).ok()?;
         Some(Hook {
@@ -731,6 +755,7 @@ fn run(
     out: Sender<HookMsg>,
     wake: Arc<dyn Fn() + Send + Sync>,
     on_panic: Arc<dyn Fn() + Send + Sync>,
+    uses: Arc<UsageRing>,
     cmds: Arc<Mutex<Vec<HookCmd>>>,
     ready: std::sync::mpsc::Sender<u32>,
 ) {
@@ -748,6 +773,7 @@ fn run(
             matcher: Matcher::default(),
             expander: Expander::default(),
             remapper: Remapper::default(),
+            uses,
             out,
             wake,
             on_panic,
@@ -916,6 +942,7 @@ mod tests {
             matcher: Matcher::default(),
             expander: Expander::default(),
             remapper: Remapper::default(),
+            uses: Arc::new(UsageRing::new()),
             out: tx,
             wake: Arc::new(|| {}),
             on_panic: Arc::new(move || {
@@ -1067,5 +1094,44 @@ mod tests {
         // Win on its own works again.
         assert!(!st.on_key(0x5B, 0x5B, 0, 0, true).suppress);
         assert!(!st.on_key(0x5B, 0x5B, 0, 0, false).suppress);
+    }
+
+    #[test]
+    fn remap_presses_reach_the_log_ring_without_repeats_or_other_keys() {
+        let remap = Remap {
+            id: 31,
+            from: Key::Vk(0x14).into(),
+            to: crate::model::RemapTo::Key(Key::Vk(0xA2)),
+            enabled: true,
+            scope: Default::default(),
+            note: String::new(),
+        };
+        let cfg = HookConfig {
+            enabled: true,
+            remaps_on: true,
+            snippets_on: true,
+            remaps: vec![remap],
+            ..Default::default()
+        };
+        let (mut st, _rx, _) = state(cfg.clone());
+        for _ in 0..3 {
+            st.on_key(0x14, 0x3A, 0, 0, true);
+            // Auto-repeat while held.
+            st.on_key(0x14, 0x3A, 0, 0, true);
+            st.on_key(0x14, 0x3A, 0, 0, true);
+            // Typing in between is never noted.
+            st.on_key(0x41, 0x1E, 0, 0, true);
+            st.on_key(0x41, 0x1E, 0, 0, false);
+            st.on_key(0x14, 0x3A, 0, 0, false);
+        }
+        // Paused: the key is not remapped, so it is not a use.
+        let mut off = cfg.clone();
+        off.enabled = false;
+        apply_config(&mut st, off);
+        st.on_key(0x14, 0x3A, 0, 0, true);
+        st.on_key(0x14, 0x3A, 0, 0, false);
+        let mut got = Vec::new();
+        st.uses.drain(|id| got.push(id));
+        assert_eq!(got, vec![31, 31, 31]);
     }
 }

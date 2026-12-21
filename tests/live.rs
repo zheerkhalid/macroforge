@@ -233,7 +233,8 @@ fn scenario() -> bool {
         pause_stops: false,
         toggle: None,
     };
-    let hook = Hook::start(cfg, tx, Arc::new(|| {}), Arc::new(|| {})).expect("the hook thread starts");
+    let uses = Arc::new(macroforge::usage::UsageRing::new());
+    let hook = Hook::start(cfg, tx, Arc::new(|| {}), Arc::new(|| {}), uses.clone()).expect("the hook thread starts");
     std::thread::sleep(Duration::from_millis(200));
     let backend = macroforge::win::real::RealBackend::new(Arc::new(|_: &str, _: &str| {}));
     focus_edit();
@@ -257,7 +258,10 @@ fn scenario() -> bool {
     // F23 acts as Backspace.
     guarded!(input::send_events(&[Event::down(Key::Vk(0x86)), Event::up(Key::Vk(0x86))], 0).unwrap());
     assert_eq!(text(), "x MacroForge سڵا", "F23 was remapped to Backspace");
-    println!("ok: remap");
+    let mut noted = Vec::new();
+    uses.drain(|id| noted.push(id));
+    assert_eq!(noted, vec![2], "the hook noted the remap press for the log, and only that");
+    println!("ok: remap (noted for the log)");
 
     // Recording sees keys typed into the test window, and the stop key ends it.
     hook.send(HookCmd::StartRecording { moves: false });

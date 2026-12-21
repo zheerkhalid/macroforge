@@ -273,7 +273,7 @@ pub fn run(mut core: Core, rx: Receiver<Inbox>, _tx: Sender<Inbox>, window_slot:
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || post_wake(raw));
         let shared = core.shared.clone();
         let on_panic: Arc<dyn Fn() + Send + Sync> = Arc::new(move || shared.cancel_runs());
-        core.hook = Hook::start(cfg, htx, wake, on_panic);
+        core.hook = Hook::start(cfg, htx, wake, on_panic, core.shared.uses.clone());
         core.shared.hook_running.store(core.hook.is_some(), Ordering::SeqCst);
         if core.hook.is_none() {
             notify("MacroForge", "The keyboard hook could not be started: hotkeys, snippets and remaps are off.");

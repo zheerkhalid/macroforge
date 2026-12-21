@@ -5,19 +5,20 @@ use super::theme::{pal, semibold, Icon};
 use super::widgets;
 use crate::engine::{lock, Cmd};
 use crate::model::format_ms;
-use crate::runlog::Outcome;
+use crate::runlog::{Filter, Kind, Outcome};
 use eframe::egui::{self, RichText, Ui};
 
 #[derive(Default)]
 pub struct LogPage {
     only_problems: bool,
+    pub filter: Filter,
     open: Option<usize>,
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let mut clear = false;
-    page_header(ui, "Run log", "Which macros ran, what started them and how they ended", |ui| {
+    page_header(ui, "Run log", "Which macros, snippets and remaps ran, what started them and how they ended", |ui| {
         if widgets::ghost_button(ui, &Icon::DELETE.with("Clear")).clicked() {
             clear = true;
         }
@@ -62,30 +63,43 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 30.0,
                 |ui| widgets::section_icon(ui, Icon::HISTORY, &format!("Recent runs ({})", entries.len())),
                 |ui| {
-                    if let Some(i) = widgets::segmented(ui, &["All", "Problems"], if app.logview.only_problems { 1 } else { 0 }) {
+                    if let Some(i) = widgets::segmented(ui, &["Any result", "Problems"], if app.logview.only_problems { 1 } else { 0 }) {
                         app.logview.only_problems = i == 1;
+                    }
+                    ui.add_space(8.0);
+                    let labels: Vec<&str> = Filter::ALL.iter().map(|f| f.label()).collect();
+                    let current = Filter::ALL.iter().position(|f| *f == app.logview.filter).unwrap_or(0);
+                    if let Some(i) = widgets::segmented(ui, &labels, current) {
+                        app.logview.filter = Filter::ALL[i];
                     }
                 },
             );
             if entries.is_empty() {
-                widgets::empty_state(ui, Icon::HISTORY, p.accent, "Nothing has run yet", "Runs show up here with what started them and how they ended.");
+                widgets::empty_state(ui, Icon::HISTORY, p.accent, "Nothing has run yet", "Macros, snippets and remaps show up here with what started them and how they ended.");
+            } else if !entries.iter().any(|e| app.logview.filter.shows(e, app.logview.only_problems)) {
+                widgets::empty_state(ui, Icon::HISTORY, p.accent, "Nothing to show", "Nothing in the log matches this filter.");
             }
-            egui::Grid::new("log-grid").num_columns(5).striped(true).spacing([16.0, 8.0]).show(ui, |ui| {
-                for h in ["When", "Macro", "Started by", "Result", "Took"] {
+            egui::Grid::new("log-grid").num_columns(5).striped(true).spacing([14.0, 8.0]).show(ui, |ui| {
+                for h in ["When", "Name", "Started by", "Result", "Took"] {
                     ui.label(RichText::new(h).font(semibold(12.5)).color(p.muted));
                 }
                 ui.end_row();
                 for (i, e) in entries.iter().enumerate() {
-                    let problem = matches!(e.outcome, Outcome::Failed(_) | Outcome::Skipped(_));
-                    if app.logview.only_problems && !problem {
+                    if !app.logview.filter.shows(e, app.logview.only_problems) {
                         continue;
                     }
-                    ui.label(RichText::new(e.time.strftime("%d %b %H:%M:%S").to_string()).size(12.5).color(p.muted));
-                    if super::bidi::needs_native(&e.name) {
-                        super::bidi::label(ui, &e.name, 13.5, true, p.text);
-                    } else {
-                        ui.label(RichText::new(&e.name).font(semibold(13.5)));
-                    }
+                    ui.label(RichText::new(e.when()).size(12.5).color(p.muted));
+                    let title = e.title();
+                    ui.horizontal(|ui| {
+                        if e.kind != Kind::Macro {
+                            ui.label(RichText::new(e.kind.label()).size(11.0).color(p.faint));
+                        }
+                        if super::bidi::needs_native(&title) {
+                            super::bidi::label(ui, &title, 13.5, true, p.text);
+                        } else {
+                            ui.label(RichText::new(&title).font(semibold(13.5)));
+                        }
+                    });
                     ui.label(RichText::new(&e.trigger).size(12.5).color(p.muted));
                     let (color, icon) = match e.outcome {
                         Outcome::Done => (p.good, Icon::DONE),
@@ -94,12 +108,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         Outcome::Skipped(_) => (p.faint, Icon::INFO),
                     };
                     let label = e.outcome.label();
-                    let short: String = label.chars().take(70).collect();
+                    // Long reasons are cut so that the Took column stays in view; the whole text is in the tooltip.
+                    let short: String = if label.chars().count() > 46 {
+                        label.chars().take(45).chain(std::iter::once('…')).collect()
+                    } else {
+                        label.clone()
+                    };
                     let resp = ui.label(RichText::new(icon.with(&short)).size(12.5).color(color));
-                    let resp = if label.len() > short.len() { resp.on_hover_text(&label) } else { resp };
+                    let resp = if short != label { resp.on_hover_text(&label) } else { resp };
                     let _ = resp;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format_ms(e.ms)).size(12.5).color(p.muted));
+                        let took = if e.kind == Kind::Macro { format_ms(e.ms) } else { "—".into() };
+                        ui.label(RichText::new(took).size(12.5).color(p.muted));
                         if !e.output.is_empty() && widgets::small_button(ui, "Output").clicked() {
                             app.logview.open = if app.logview.open == Some(i) { None } else { Some(i) };
                         }
@@ -118,7 +138,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
         });
         ui.add_space(8.0);
-        widgets::hint(ui, "Only macro names and results are kept, never what was typed. Turn the log off in Settings.");
+        widgets::hint(
+            ui,
+            "Only names and results are kept, never what was typed: a snippet by its name, a remap by its own keys. Uses less than a minute apart are counted in one line. Turn the log, or remap use, off in Settings.",
+        );
         ui.add_space(24.0);
     });
     if let Some(id) = stop {

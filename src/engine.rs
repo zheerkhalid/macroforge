@@ -12,11 +12,12 @@ use crate::keys::{parse_chord, parse_sequence, Chord, PressKind};
 use crate::matcher::{Binding, ID_PICKER};
 use crate::model::{Library, Scope, Step};
 use crate::recorder::{self, RecordOptions, Recorded};
-use crate::runlog::{self, Entry, Outcome, RunLog};
+use crate::runlog::{self, Entry, Kind, Outcome, RunLog};
 use crate::runner::{perform_expansion, RunError, Runner};
 use crate::startup::Startup;
 use crate::store::Data;
 use crate::triggers::{self, Observation, TriggerState};
+use crate::usage::UsageRing;
 use crate::win::hook::{CaptureKind, Hook, HookCmd, HookConfig, HookMsg};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,6 +95,8 @@ pub struct Shared {
     /// The clipboard sequence number after the last snippet: a clipboard
     /// trigger must not take MacroForge's own paste for the user copying.
     pub own_clip_seq: AtomicU64,
+    /// Remaps pressed, as the hook notes them (ids only; emptied on each tick).
+    pub uses: Arc<UsageRing>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -122,6 +125,7 @@ impl Shared {
             hook_running: AtomicBool::new(false),
             typing: AtomicBool::new(false),
             own_clip_seq: AtomicU64::new(u64::MAX),
+            uses: Arc::new(UsageRing::new()),
         }
     }
 
@@ -149,6 +153,26 @@ impl Shared {
     pub fn cancel_runs(&self) {
         for r in lock(&self.running).iter() {
             r.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// One use of a snippet or remap: joins the entry of its last use if
+    /// that was less than a minute ago.
+    pub fn note_use(&self, kind: Kind, source: u64, name: &str, trigger: &str, outcome: Outcome, time: jiff::civil::DateTime) {
+        lock(&self.log).note_use(kind, source, name, trigger, outcome, time, runlog::COALESCE);
+        self.wake();
+    }
+
+    /// Writes finished snippet and remap entries to the log file (all of
+    /// them when `all`, at quit).
+    pub fn flush_log(&self, now: jiff::civil::DateTime, all: bool) {
+        let window = if all { jiff::SignedDuration::ZERO } else { runlog::COALESCE };
+        let closed = lock(&self.log).take_closed(now, window);
+        if closed.is_empty() || self.demo || !lock(&self.data).settings.log_runs {
+            return;
+        }
+        for e in &closed {
+            runlog::append_file(&self.data_dir, e);
         }
     }
 
@@ -313,14 +337,7 @@ impl Core {
         };
         let Some(m) = m else { return };
         let skip = |core: &Core, why: &str| {
-            core.log(Entry {
-                time: core.backend.now(),
-                name: m.name.clone(),
-                trigger: trigger.clone(),
-                outcome: Outcome::Skipped(why.into()),
-                ms: 0,
-                output: vec![],
-            });
+            core.log(Entry::new(core.backend.now(), m.name.clone(), trigger.clone(), Outcome::Skipped(why.into())));
         };
         {
             let mut running = lock(&self.shared.running);
@@ -365,14 +382,7 @@ impl Core {
                 .name("macroforge-run".into())
                 .spawn(move || {
                     let start = Instant::now();
-                    let mut entry = Entry {
-                        time: b.now(),
-                        name: m2.name.clone(),
-                        trigger: trig,
-                        outcome: Outcome::Done,
-                        ms: 0,
-                        output: vec![],
-                    };
+                    let mut entry = Entry::new(b.now(), m2.name.clone(), trig, Outcome::Done);
                     // The macro, or a macro it runs, came from an imported file.
                     let unconfirmed: Vec<u64> = lib.needing_confirmation(&m2).iter().map(|x| x.id).collect();
                     if !unconfirmed.is_empty() {
@@ -411,6 +421,52 @@ impl Core {
             }
         }
         self.shared.wake();
+    }
+
+    /// Empties the hook's ring of remap presses into the log.
+    pub fn take_remap_uses(&mut self) {
+        let mut ids: Vec<u64> = Vec::new();
+        self.shared.uses.drain(|id| ids.push(id));
+        self.shared.uses.take_dropped();
+        if ids.is_empty() {
+            return;
+        }
+        let names: Vec<(u64, String)> = {
+            let d = lock(&self.shared.data);
+            if !(d.settings.log_runs && d.settings.log_remaps) {
+                return;
+            }
+            ids.iter()
+                .filter_map(|id| d.library.remaps.iter().find(|r| r.id == *id).map(|r| (*id, r.log_name())))
+                .collect()
+        };
+        let now = self.backend.now();
+        for (id, name) in names {
+            self.shared.note_use(Kind::Remap, id, &name, "Remap", Outcome::Done, now);
+        }
+    }
+
+    /// Whether remaps work now (MacroForge on and remapping on).
+    fn remaps_live(&self) -> bool {
+        let d = lock(&self.shared.data);
+        d.settings.enabled && d.settings.remaps_on
+    }
+
+    /// Notes in the log that remaps were turned on or off (`by`: what did it),
+    /// when there are remaps and remap use is logged.
+    fn note_remap_switch(&self, before: bool, by: &str) {
+        let after = self.remaps_live();
+        if before == after {
+            return;
+        }
+        let wanted = {
+            let d = lock(&self.shared.data);
+            d.settings.log_runs && d.settings.log_remaps && d.library.active_remaps().next().is_some()
+        };
+        if wanted {
+            let name = if after { "Remaps turned on" } else { "Remaps turned off" };
+            self.log(Entry::new(self.backend.now(), name, by, Outcome::Done).with_kind(Kind::Remap));
+        }
     }
 
     fn log(&self, e: Entry) {
@@ -512,12 +568,14 @@ impl Core {
             }
             HookMsg::Panic => self.panic(),
             HookMsg::Toggle => {
+                let before = self.remaps_live();
                 let on = {
                     let mut d = lock(&self.shared.data);
                     d.settings.enabled = !d.settings.enabled;
                     d.settings.enabled
                 };
                 self.changed_by_engine();
+                self.note_remap_switch(before, "On/off shortcut");
                 self.backend.notify("MacroForge", if on { "MacroForge is on." } else { "MacroForge is paused." });
             }
             HookMsg::Captured(s) => {
@@ -537,9 +595,19 @@ impl Core {
                         self.shared.toast(format!("Could not change the start-with-Windows entry: {e}"), true);
                     }
                 }
+                let before = self.remaps_live();
+                let was_enabled = lock(&self.shared.data).settings.enabled;
+                let by = if d.settings.enabled == was_enabled {
+                    "Settings"
+                } else if d.settings.enabled {
+                    "MacroForge switched on"
+                } else {
+                    "MacroForge paused"
+                };
                 *lock(&self.shared.data) = *d;
                 self.save();
                 self.push_config();
+                self.note_remap_switch(before, by);
             }
             Cmd::Run { id, trigger } => self.start_run(id, trigger, vec![]),
             Cmd::StopAll => self.stop_all(),
@@ -579,8 +647,10 @@ impl Core {
                 }
             }
             Cmd::SetEnabled(on) => {
+                let before = self.remaps_live();
                 lock(&self.shared.data).settings.enabled = on;
                 self.changed_by_engine();
+                self.note_remap_switch(before, if on { "MacroForge switched on" } else { "MacroForge paused" });
             }
             Cmd::SetProfile(name) => {
                 lock(&self.shared.data).library.active_profile = name;
@@ -593,6 +663,8 @@ impl Core {
             Cmd::Handover(text) => return self.handover(&text),
             Cmd::Quit => {
                 self.stop_all();
+                self.take_remap_uses();
+                self.shared.flush_log(self.backend.now(), true);
                 return false;
             }
         }
@@ -612,6 +684,8 @@ impl Core {
             "stop" => self.panic(),
             "open" => self.request_ui(UiRequest::Open((!rest.is_empty()).then(|| rest.to_string()))),
             "quit" => {
+                self.take_remap_uses();
+                self.shared.flush_log(self.backend.now(), true);
                 self.request_ui(UiRequest::Quit);
                 self.shared.quit.store(true, Ordering::SeqCst);
                 self.stop_all();
@@ -625,6 +699,8 @@ impl Core {
     /// Looks at the PC and starts macros whose triggers fired. Called twice a second.
     pub fn tick(&mut self, real: bool) {
         self.ticks += 1;
+        self.take_remap_uses();
+        self.shared.flush_log(self.backend.now(), false);
         if real {
             let locked = crate::win::system::session_locked();
             if self.was_locked && !locked {
@@ -716,9 +792,11 @@ fn run_job(job: Job, b: &dyn Backend, shared: &Shared) {
     match job {
         Job::Expand(id, x) => {
             if let Some(s) = lib.snippets.iter().find(|s| s.id == id) {
-                if let Err(e) = perform_expansion(b, &lib, s, &x) {
+                let res = perform_expansion(b, &lib, s, &x);
+                if let Err(e) = &res {
                     shared.toast(format!("Snippet {}: {e}", s.abbr), true);
                 }
+                note_snippet(shared, b, s, &format!("Typed {}", s.abbr), res);
             }
         }
         Job::Picker => {
@@ -746,12 +824,24 @@ fn run_job(job: Job, b: &dyn Backend, shared: &Shared) {
                     delimiter: None,
                     case: crate::expand::CaseStyle::AsIs,
                 };
-                if let Err(e) = perform_expansion(b, &lib, s, &x) {
+                let res = perform_expansion(b, &lib, s, &x);
+                if let Err(e) = &res {
                     shared.toast(format!("Snippet {}: {e}", s.abbr), true);
                 }
+                note_snippet(shared, b, s, "Snippet picker", res);
             }
         }
     }
+}
+
+/// Logs a snippet expansion by the snippet's name only, never its text.
+fn note_snippet(shared: &Shared, b: &dyn Backend, s: &crate::model::Snippet, trigger: &str, res: Result<bool, String>) {
+    let outcome = match res {
+        Ok(true) => Outcome::Done,
+        Ok(false) => Outcome::Skipped("the form was cancelled".into()),
+        Err(e) => Outcome::Failed(e),
+    };
+    shared.note_use(Kind::Snippet, s.id, &s.log_name(), trigger, outcome, b.now());
 }
 
 /// The running engine, as seen from the main thread.
@@ -1048,5 +1138,113 @@ mod tests {
         assert_eq!(cfg.snippets.len(), 1);
         assert!(cfg.panic.is_some());
         assert!(cfg.toggle.is_none());
+    }
+
+    fn remap_lib() -> Library {
+        let mut lib = Library::default();
+        lib.remaps.push(crate::model::Remap {
+            id: 40,
+            from: crate::model::RemapFrom::COPILOT,
+            to: crate::model::RemapTo::Key(crate::keys::Key::Vk(0xA2)),
+            enabled: true,
+            scope: Scope::default(),
+            note: String::new(),
+        });
+        lib
+    }
+
+    #[test]
+    fn remap_presses_from_the_hook_are_logged_and_coalesced() {
+        let shared = shared_with(remap_lib());
+        let fake = Arc::new(FakeBackend::new());
+        let (tx, _rx) = channel();
+        let mut core = Core::new(shared.clone(), fake.clone(), tx, Arc::new(|| {}), false);
+        for _ in 0..14 {
+            assert!(shared.uses.push(40));
+        }
+        // A remap deleted since it was pressed is left out.
+        shared.uses.push(99);
+        core.tick(false);
+        {
+            let log = lock(&shared.log);
+            assert_eq!(log.entries.len(), 1);
+            let e = &log.entries[0];
+            assert_eq!(e.kind, Kind::Remap);
+            assert_eq!(e.title(), "Copilot key → LCtrl · used 14 times");
+            assert_eq!(e.trigger, "Remap");
+            assert_eq!(e.outcome, Outcome::Done);
+        }
+        // The next tick adds to the same line.
+        shared.uses.push(40);
+        core.tick(false);
+        assert_eq!(lock(&shared.log).entries[0].count, 15);
+        // Switched off in Settings: nothing more is logged.
+        let mut d = shared.data();
+        d.settings.log_remaps = false;
+        core.handle(Inbox::Cmd(Cmd::SetData(Box::new(d))));
+        shared.uses.push(40);
+        core.tick(false);
+        assert_eq!(lock(&shared.log).entries[0].count, 15);
+        assert_eq!(shared.uses.drain(|_| {}), 0, "the ring is still emptied");
+    }
+
+    #[test]
+    fn turning_remaps_off_and_on_is_noted() {
+        let shared = shared_with(remap_lib());
+        let fake = Arc::new(FakeBackend::new());
+        let (tx, _rx) = channel();
+        let mut core = Core::new(shared.clone(), fake.clone(), tx, Arc::new(|| {}), false);
+        let mut d = shared.data();
+        d.settings.remaps_on = false;
+        core.handle(Inbox::Cmd(Cmd::SetData(Box::new(d.clone()))));
+        core.handle(Inbox::Cmd(Cmd::SetEnabled(false)));
+        d.settings.remaps_on = true;
+        d.settings.enabled = true;
+        core.handle(Inbox::Cmd(Cmd::SetData(Box::new(d))));
+        core.handle(Inbox::Hook(HookMsg::Toggle));
+        let log = lock(&shared.log);
+        let notes: Vec<(String, String)> = log.entries.iter().rev().map(|e| (e.name.clone(), e.trigger.clone())).collect();
+        assert_eq!(
+            notes,
+            vec![
+                ("Remaps turned off".to_string(), "Settings".to_string()),
+                ("Remaps turned on".to_string(), "MacroForge switched on".to_string()),
+                ("Remaps turned off".to_string(), "On/off shortcut".to_string()),
+            ],
+            "pausing while remaps are already off notes nothing"
+        );
+        assert!(log.entries.iter().all(|e| e.kind == Kind::Remap));
+    }
+
+    #[test]
+    fn snippet_expansions_are_logged_by_name_never_by_text() {
+        let mut lib = Library::default();
+        let mut s = crate::model::Snippet::new(5, ";addr", "14 Secret Street");
+        s.label = "Home address".into();
+        lib.snippets.push(s);
+        let shared = shared_with(lib);
+        let fake = Arc::new(FakeBackend::new());
+        let (tx, _rx) = channel();
+        let core = Core::new(shared.clone(), fake.clone(), tx, Arc::new(|| {}), false);
+        for n in 1..=3 {
+            fake.set_text(";addr");
+            let x = Expansion {
+                id: 5,
+                erase: 5,
+                delimiter: None,
+                case: crate::expand::CaseStyle::AsIs,
+            };
+            let _ = core.worker.send(Job::Expand(5, x));
+            assert!(wait_for(|| lock(&shared.log).entries.front().is_some_and(|e| e.count == n)));
+        }
+        let log = lock(&shared.log);
+        assert_eq!(log.entries.len(), 1);
+        let e = &log.entries[0];
+        assert_eq!(e.kind, Kind::Snippet);
+        assert_eq!(e.title(), "Home address (;addr) · used 3 times");
+        assert_eq!(e.trigger, "Typed ;addr");
+        let all = format!("{:?}", log.entries);
+        assert!(!all.contains("Secret"), "the expanded text is never logged");
+        assert!(!runlog::line(e).contains("Secret"));
     }
 }

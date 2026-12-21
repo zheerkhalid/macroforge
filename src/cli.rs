@@ -117,12 +117,8 @@ pub fn run(data_dir: &Path, name: &str) -> i32 {
         crate::runlog::append_file(
             data_dir,
             &Entry {
-                time: crate::win::system::local_now(),
-                name: m.name.clone(),
-                trigger: "Command line".into(),
-                outcome: outcome.clone(),
                 ms: start.elapsed().as_millis() as u64,
-                output: vec![],
+                ..Entry::new(crate::win::system::local_now(), m.name.clone(), "Command line", outcome.clone())
             },
         );
     }

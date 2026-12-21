@@ -1138,6 +1138,15 @@ pub struct Snippet {
 }
 
 impl Snippet {
+    /// The name in the log: its label, or the abbreviation. Never its text.
+    pub fn log_name(&self) -> String {
+        if self.label.trim().is_empty() {
+            self.abbr.clone()
+        } else {
+            format!("{} ({})", self.label.trim(), self.abbr)
+        }
+    }
+
     pub fn new(id: u64, abbr: &str, text: &str) -> Snippet {
         Snippet {
             id,
@@ -1268,6 +1277,11 @@ pub struct Remap {
 }
 
 impl Remap {
+    /// The name in the log: the remap's own keys, "Copilot key → LCtrl".
+    pub fn log_name(&self) -> String {
+        format!("{} → {}", self.from.describe(), self.describe_to())
+    }
+
     pub fn describe_to(&self) -> String {
         match &self.to {
             RemapTo::Key(k) => k.to_string(),

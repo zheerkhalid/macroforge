@@ -4,7 +4,7 @@
 use crate::keys::{Hotkey, Key, PressKind};
 use crate::model::*;
 use crate::recorder::{RecEvent, Recorded};
-use crate::runlog::{Entry, Outcome, RunLog};
+use crate::runlog::{Entry, Kind, Outcome, RunLog, COALESCE};
 use jiff::civil::{date, DateTime as NaiveDateTime};
 use jiff::SignedDuration;
 
@@ -304,19 +304,64 @@ pub fn log() -> RunLog {
             80,
         ),
     ];
-    for (name, trigger, outcome, ms, min) in rows {
-        log.push(Entry {
-            time: base + SignedDuration::from_mins(min),
-            name: name.into(),
-            trigger: trigger.into(),
-            outcome,
-            ms,
-            output: if name == "Rename downloads" {
-                vec!["New invoice: invoice-2026-117.pdf on 2026-12-05".into()]
-            } else {
-                vec![]
-            },
-        });
+    // Macro runs, snippet expansions and remap use, oldest first.
+    let lib = library();
+    let remap = |i: usize| lib.remaps.get(i).map(|r| (r.id, r.log_name())).unwrap_or_default();
+    let snippet = |abbr: &str| {
+        lib.snippets
+            .iter()
+            .find(|s| s.abbr == abbr)
+            .map(|s| (s.id, s.log_name(), format!("Typed {}", s.abbr)))
+            .unwrap_or_default()
+    };
+    enum Ev {
+        Run(&'static str, &'static str, Outcome, u64),
+        Remap(usize),
+        Snippet(&'static str),
+        Switch(bool, &'static str),
+    }
+    let mut events: Vec<(i64, Ev)> = rows
+        .into_iter()
+        .map(|(name, trigger, outcome, ms, min)| (min * 60, Ev::Run(name, trigger, outcome, ms)))
+        .collect();
+    events.push((20 * 60, Ev::Switch(false, "MacroForge paused")));
+    events.push((23 * 60, Ev::Switch(true, "MacroForge switched on")));
+    events.push((45 * 60 + 12, Ev::Snippet(";addr")));
+    for sec in [0, 40, 75] {
+        events.push((70 * 60 + sec, Ev::Remap(1)));
+    }
+    events.push((58 * 60 + 3, Ev::Snippet(";sig")));
+    events.push((58 * 60 + 41, Ev::Snippet(";sig")));
+    // The Copilot key held as Ctrl for a burst of shortcuts.
+    for i in 0..14 {
+        events.push((84 * 60 + 5 * i, Ev::Remap(0)));
+    }
+    events.push((86 * 60 + 30, Ev::Snippet(";ty")));
+    events.sort_by_key(|(t, _)| *t);
+    for (sec, ev) in events {
+        let time = base + SignedDuration::from_secs(sec);
+        match ev {
+            Ev::Run(name, trigger, outcome, ms) => {
+                let mut e = Entry::new(time, name, trigger, outcome);
+                e.ms = ms;
+                if name == "Rename downloads" {
+                    e.output = vec!["New invoice: invoice-2026-117.pdf on 2026-12-05".into()];
+                }
+                log.push(e);
+            }
+            Ev::Remap(i) => {
+                let (id, name) = remap(i);
+                log.note_use(Kind::Remap, id, &name, "Remap", Outcome::Done, time, COALESCE);
+            }
+            Ev::Snippet(abbr) => {
+                let (id, name, trigger) = snippet(abbr);
+                log.note_use(Kind::Snippet, id, &name, &trigger, Outcome::Done, time, COALESCE);
+            }
+            Ev::Switch(on, by) => {
+                let name = if on { "Remaps turned on" } else { "Remaps turned off" };
+                log.push(Entry::new(time, name, by, Outcome::Done).with_kind(Kind::Remap));
+            }
+        }
     }
     log
 }
@@ -356,7 +401,12 @@ mod tests {
             assert!(crate::runner::check_macro(m).is_empty(), "{}: {:?}", m.name, crate::runner::check_macro(m));
         }
         assert!(lib.snippets.len() >= 8);
-        assert_eq!(log().entries.len(), 8);
+        let log = log();
+        assert_eq!(log.entries.iter().filter(|e| e.kind == Kind::Macro).count(), 8);
+        let copilot = &log.entries[1];
+        assert_eq!(copilot.title(), "Copilot key → LCtrl · used 14 times");
+        assert!(log.entries.iter().any(|e| e.kind == Kind::Snippet && e.count == 2));
+        assert!(log.entries.iter().any(|e| e.name == "Remaps turned off"));
         let steps = crate::recorder::tidy(crate::recorder::to_steps(&recording(), &Default::default()));
         assert!(steps.len() >= 4);
     }
