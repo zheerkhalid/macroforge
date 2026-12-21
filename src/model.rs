@@ -1,7 +1,8 @@
 //! The things a user makes: macros (triggers + steps), text snippets and key
 //! remaps, grouped in folders and switched by profiles.
 
-use crate::keys::{Hotkey, Key};
+use crate::keys::{format_chord, parse_chord, Chord, Hotkey, Key, MOD_SHIFT, MOD_WIN};
+use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Which apps something applies to.
@@ -1165,10 +1166,98 @@ pub enum RemapTo {
     Disabled,
 }
 
+/// What a remap starts from: one key ("CapsLock"), or a key pressed
+/// together with modifiers ("Win+Shift+F23", which is what the Copilot key
+/// sends). Saved as text, so files with a single key name still load.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RemapFrom {
+    pub mods: u8,
+    pub key: Key,
+}
+
+impl RemapFrom {
+    /// The Copilot key: Windows receives it as Win+Shift+F23.
+    pub const COPILOT: RemapFrom = RemapFrom {
+        mods: MOD_WIN | MOD_SHIFT,
+        key: Key::Vk(0x86),
+    };
+
+    pub const fn key(key: Key) -> RemapFrom {
+        RemapFrom { mods: 0, key }
+    }
+
+    pub fn is_copilot(self) -> bool {
+        self == RemapFrom::COPILOT
+    }
+
+    /// Whether this is a shortcut (modifiers + key) rather than one key.
+    pub fn is_shortcut(self) -> bool {
+        self.mods != 0
+    }
+
+    /// The text saved in files and shown in the key field: "Win+Shift+F23", "CapsLock".
+    pub fn text(self) -> String {
+        format_chord(&Chord::new(self.mods, self.key))
+    }
+
+    /// The name shown to people: "Copilot key" for Win+Shift+F23.
+    pub fn describe(self) -> String {
+        if self.is_copilot() {
+            "Copilot key".into()
+        } else {
+            self.text()
+        }
+    }
+
+    /// Parses "CapsLock", "Win+Shift+F23", "Ctrl+MouseX1" or "Copilot key".
+    pub fn parse(text: &str) -> Result<RemapFrom, String> {
+        let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+        if squeezed == "copilot" || squeezed == "copilotkey" {
+            return Ok(RemapFrom::COPILOT);
+        }
+        let c = parse_chord(text)?;
+        if c.prefix.is_some() {
+            return Err("A remap starts from one key or a shortcut such as Win+Shift+F23, not from two keys joined with &.".into());
+        }
+        if c.key.is_wheel() {
+            return Err("The mouse wheel cannot be remapped.".into());
+        }
+        if c.mods != 0 && c.key.modifier() != 0 {
+            return Err("A shortcut to remap needs a key that is not Ctrl, Alt, Shift or Win, such as Win+Shift+F23.".into());
+        }
+        Ok(RemapFrom { mods: c.mods, key: c.key })
+    }
+}
+
+impl From<Key> for RemapFrom {
+    fn from(key: Key) -> RemapFrom {
+        RemapFrom::key(key)
+    }
+}
+
+impl fmt::Display for RemapFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+impl Serialize for RemapFrom {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.text())
+    }
+}
+
+impl<'de> Deserialize<'de> for RemapFrom {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        RemapFrom::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Remap {
     pub id: u64,
-    pub from: Key,
+    pub from: RemapFrom,
     pub to: RemapTo,
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -1492,7 +1581,7 @@ mod tests {
         // Ids keep growing even when an item was added with a high id.
         lib.remaps.push(Remap {
             id: 99,
-            from: Key::Vk(0x14),
+            from: Key::Vk(0x14).into(),
             to: RemapTo::Disabled,
             enabled: true,
             scope: Scope::default(),
@@ -1536,5 +1625,60 @@ mod tests {
         );
         assert_eq!(format_ms(1500), "1.5 s");
         assert_eq!(format_ms(250), "250 ms");
+    }
+
+    #[test]
+    fn remap_files_from_1_0_still_load() {
+        // A library saved by MacroForge 1.0: "from" is one key name.
+        let old = r#"{"remaps":[
+            {"id":3,"from":"CapsLock","to":{"to":"key","keys":"Escape"},"enabled":true},
+            {"id":4,"from":"MouseX1","to":{"to":"shortcut","keys":"Ctrl+C"}},
+            {"id":5,"from":"Insert","to":{"to":"disabled"},"note":"x"},
+            {"id":6,"from":"LShift","to":{"to":"key","keys":"Plus"}},
+            {"id":7,"from":"Plus","to":{"to":"key","keys":"VK86"}}
+        ],"next_id":8}"#;
+        let lib: Library = serde_json::from_str(old).unwrap();
+        assert_eq!(lib.remaps.len(), 5);
+        assert_eq!(lib.remaps[0].from, RemapFrom::key(Key::Vk(0x14)));
+        assert_eq!(lib.remaps[1].from, RemapFrom::key(Key::MouseX1));
+        assert_eq!(lib.remaps[3].from, RemapFrom::key(Key::Vk(0xA0)));
+        assert_eq!(lib.remaps[4].from, RemapFrom::key(Key::Vk(0xBB)));
+        assert!(lib.remaps.iter().all(|r| !r.from.is_shortcut()));
+        // Saved again, a single key is written exactly as before.
+        let text = serde_json::to_string(&lib.remaps[0]).unwrap();
+        assert!(text.contains(r#""from":"CapsLock""#), "{text}");
+        let back: Library = serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
+        assert_eq!(back, lib);
+    }
+
+    #[test]
+    fn shortcut_sources_and_the_copilot_key() {
+        let c = RemapFrom::parse("Win+Shift+F23").unwrap();
+        assert!(c.is_copilot() && c.is_shortcut());
+        assert_eq!(RemapFrom::parse("shift + win + f23").unwrap(), c);
+        assert_eq!(RemapFrom::parse("Copilot key").unwrap(), c);
+        assert_eq!(c.describe(), "Copilot key");
+        assert_eq!(c.to_string(), "Copilot key");
+        let r = Remap {
+            id: 1,
+            from: c,
+            to: RemapTo::Key(Key::Vk(0xA2)),
+            enabled: true,
+            scope: Scope::default(),
+            note: String::new(),
+        };
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(text.contains(r#""from":"Shift+Win+F23""#), "{text}");
+        assert_eq!(serde_json::from_str::<Remap>(&text).unwrap(), r);
+        assert_eq!(
+            RemapFrom::parse("Ctrl+Alt+J").unwrap(),
+            RemapFrom { mods: crate::keys::MOD_CTRL | crate::keys::MOD_ALT, key: Key::Vk(0x4A) }
+        );
+        // Not allowed as a source.
+        assert!(RemapFrom::parse("CapsLock & J").is_err());
+        assert!(RemapFrom::parse("Ctrl+LShift").is_err());
+        assert!(RemapFrom::parse("WheelUp").is_err());
+        assert!(RemapFrom::parse("Nope").is_err());
+        assert!(serde_json::from_str::<Remap>(r#"{"id":1,"from":"Nope","to":{"to":"disabled"}}"#).is_err());
     }
 }

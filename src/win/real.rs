@@ -6,7 +6,7 @@ use crate::backend::{Backend, Bitmap, Rect, WinInfo};
 use crate::matcher::Event;
 use crate::model::{Sound, SystemAction, WindowOp};
 use crate::template::FieldSpec;
-use chrono::NaiveDateTime;
+use jiff::civil::DateTime as NaiveDateTime;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,7 +251,7 @@ impl Backend for RealBackend {
     }
 
     fn now(&self) -> NaiveDateTime {
-        chrono::Local::now().naive_local()
+        super::system::local_now()
     }
 
     fn sleep(&self, ms: u64) {

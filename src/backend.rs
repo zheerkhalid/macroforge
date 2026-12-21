@@ -5,7 +5,7 @@
 use crate::matcher::Event;
 use crate::model::{Snap, Sound, SystemAction, WindowOp};
 use crate::template::FieldSpec;
-use chrono::NaiveDateTime;
+use jiff::civil::DateTime as NaiveDateTime;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

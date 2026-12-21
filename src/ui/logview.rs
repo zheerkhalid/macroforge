@@ -80,7 +80,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if app.logview.only_problems && !problem {
                         continue;
                     }
-                    ui.label(RichText::new(e.time.format("%d %b %H:%M:%S").to_string()).size(12.5).color(p.muted));
+                    ui.label(RichText::new(e.time.strftime("%d %b %H:%M:%S").to_string()).size(12.5).color(p.muted));
                     if super::bidi::needs_native(&e.name) {
                         super::bidi::label(ui, &e.name, 13.5, true, p.text);
                     } else {

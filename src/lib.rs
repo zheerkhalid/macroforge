@@ -10,6 +10,7 @@ pub mod fake;
 pub mod keys;
 pub mod matcher;
 pub mod model;
+pub mod powertoys;
 pub mod recorder;
 pub mod remap;
 pub mod runlog;

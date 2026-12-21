@@ -25,7 +25,7 @@ impl SnippetsPage {
 }
 
 /// The text as it would be typed now (fill-in fields take their suggested values).
-pub fn preview(lib: &Library, text: &str, now: chrono::NaiveDateTime) -> String {
+pub fn preview(lib: &Library, text: &str, now: jiff::civil::DateTime) -> String {
     let snippet = |abbr: &str| crate::runner::snippet_text(lib, abbr);
     let mut fields = HashMap::new();
     for f in crate::template::fields(text, &snippet) {
@@ -197,7 +197,7 @@ fn editor(app: &mut App, ui: &mut Ui) {
         });
         return;
     };
-    let now = if app.demo { crate::demo::now() } else { chrono::Local::now().naive_local() };
+    let now = if app.demo { crate::demo::now() } else { crate::win::system::local_now() };
     let lib_copy = app.data.library.clone();
     let apps = app.snippets.apps.clone();
     let mut changed = false;

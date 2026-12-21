@@ -1,7 +1,7 @@
 ; MacroForge installer (Inno Setup 6). Per-user: no administrator rights needed.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.2"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef TargetDir
   #define TargetDir "..\target"

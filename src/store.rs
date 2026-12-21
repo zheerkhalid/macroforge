@@ -361,7 +361,7 @@ mod tests {
         src.macros.push(risky);
         src.remaps.push(Remap {
             id: 60,
-            from: crate::keys::Key::Vk(0x14),
+            from: crate::keys::Key::Vk(0x14).into(),
             to: RemapTo::Disabled,
             enabled: true,
             scope: Scope::default(),

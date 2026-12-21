@@ -5,7 +5,7 @@ use super::app::App;
 use super::theme::{pal, pal_ctx, semibold, Icon};
 use super::widgets;
 use crate::keys::{parse_chord, parse_key, parse_sequence, Hotkey};
-use crate::model::{RemapTo, Scope, ScopeMode, Step, Trigger, WindowMatch};
+use crate::model::{RemapFrom, RemapTo, Scope, ScopeMode, Step, Trigger, WindowMatch};
 use crate::win::hook::CaptureKind;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
@@ -26,7 +26,7 @@ pub enum CaptureTarget {
 impl CaptureTarget {
     pub fn kind(&self) -> CaptureKind {
         match self {
-            CaptureTarget::RemapFrom(_) | CaptureTarget::RemapToKey(_) | CaptureTarget::StepKey { .. } => CaptureKind::Key,
+            CaptureTarget::RemapToKey(_) | CaptureTarget::StepKey { .. } => CaptureKind::Key,
             _ => CaptureKind::Chord,
         }
     }
@@ -77,8 +77,8 @@ pub fn apply_capture(app: &mut App, target: &CaptureTarget, text: &str) {
             }
         }
         CaptureTarget::RemapFrom(id) => {
-            if let (Some(r), Some(k)) = (lib.remaps.iter_mut().find(|r| r.id == *id), parse_key(text)) {
-                r.from = k;
+            if let (Some(r), Ok(f)) = (lib.remaps.iter_mut().find(|r| r.id == *id), RemapFrom::parse(text)) {
+                r.from = f;
             }
         }
         CaptureTarget::RemapToKey(id) => {
@@ -109,6 +109,7 @@ pub fn capture_overlay(app: &mut App, ctx: &egui::Context) {
     let p = pal_ctx(ctx);
     let mut cancel = false;
     let key_only = app.capture.as_ref().map(|c| c.target.kind() == CaptureKind::Key).unwrap_or(false);
+    let remap_from = app.capture.as_ref().is_some_and(|c| matches!(c.target, CaptureTarget::RemapFrom(_)));
     egui::Modal::new(egui::Id::new("capture"))
         .frame(widgets::modal_frame(ctx))
         .show(ctx, |ui| {
@@ -117,12 +118,21 @@ pub fn capture_overlay(app: &mut App, ctx: &egui::Context) {
                 ui.label(RichText::new(Icon::KEYBOARD.glyph()).size(34.0).color(p.accent));
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(if key_only { "Press the key" } else { "Press the shortcut" }).font(semibold(19.0)),
+                    RichText::new(if key_only {
+                        "Press the key"
+                    } else if remap_from {
+                        "Press the key or shortcut"
+                    } else {
+                        "Press the shortcut"
+                    })
+                    .font(semibold(19.0)),
                 );
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(if key_only {
                         "Any key or mouse button (except the left and right buttons)."
+                    } else if remap_from {
+                        "One key, or a key with Ctrl, Alt, Shift or Win. The Copilot key works too: Windows receives it as Win+Shift+F23."
                     } else {
                         "Hold the modifiers (Ctrl, Alt, Shift, Win) and press a key, or press a modifier alone. Mouse side buttons and the wheel work too."
                     })

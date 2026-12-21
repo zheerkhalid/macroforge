@@ -379,6 +379,11 @@ impl State {
         self.last_kb_tick = t;
         let key = Key::Vk(vk as u16);
         let ev = Event { key, down };
+        if !from_remap {
+            // Shortcut remaps (the Copilot key) need to know which
+            // modifiers are physically held, whatever happens below.
+            self.remapper.observe(ev);
+        }
         let was_down = self.keystate[(vk & 0xFF) as usize] & 0x80 != 0;
         if down {
             self.refresh_app(t);
@@ -959,7 +964,7 @@ mod tests {
     fn a_remapped_key_is_released_after_pausing_or_switching_remaps_off() {
         let remap = Remap {
             id: 1,
-            from: Key::Vk(0x14),
+            from: Key::Vk(0x14).into(),
             to: crate::model::RemapTo::Key(Key::Vk(0xA2)),
             enabled: true,
             scope: Default::default(),
@@ -991,5 +996,76 @@ mod tests {
             let act = st.on_key(0x14, 0x3A, 0, 0, true);
             assert!(act.sends.is_empty() && !act.suppress);
         }
+    }
+
+    #[test]
+    fn the_copilot_key_as_left_ctrl_through_the_hook() {
+        let remap = Remap {
+            id: 1,
+            from: crate::model::RemapFrom::COPILOT,
+            to: crate::model::RemapTo::Key(Key::Vk(0xA2)),
+            enabled: true,
+            scope: Default::default(),
+            note: String::new(),
+        };
+        let cfg = HookConfig {
+            enabled: true,
+            remaps_on: true,
+            hotkeys_on: true,
+            remaps: vec![remap],
+            bindings: vec![Binding::parse(9, &crate::keys::Hotkey::new("Ctrl+C"), &Default::default()).unwrap()],
+            ..Default::default()
+        };
+        let (mut st, _rx, _) = state(cfg);
+        let inj = LLKHF_INJECTED.0;
+        // What MacroForge sends comes back through the hook, marked as its own.
+        let echo = |st: &mut State, act: &Act| {
+            for (e, tag) in &act.sends {
+                let a = st.on_key(e.key.vk().unwrap() as u32, 0, inj, *tag, e.down);
+                assert!(!a.suppress, "MacroForge's own keys pass");
+            }
+        };
+        // The keyboard sends LWin, LShift, F23.
+        assert!(!st.on_key(0x5B, 0x5B, 0, 0, true).suppress);
+        assert!(!st.on_key(0xA0, 0x2A, 0, 0, true).suppress);
+        let act = st.on_key(0x86, 0x6E, 0, 0, true);
+        assert!(act.suppress, "F23 does not reach the apps (Copilot does not open)");
+        let sent: Vec<Event> = act.sends.iter().map(|(e, _)| *e).collect();
+        assert_eq!(
+            sent,
+            vec![
+                Event::down(Key::Vk(0xE8)),
+                Event::up(Key::Vk(0xE8)),
+                Event::up(Key::Vk(0xA0)),
+                Event::up(Key::Vk(0x5B)),
+                Event::down(Key::Vk(0xA2)),
+            ]
+        );
+        assert!(act.sends.iter().all(|(_, t)| *t == MAGIC_REMAP));
+        echo(&mut st, &act);
+        // The apps now see only Ctrl held.
+        assert_eq!(st.mods(), MOD_CTRL);
+        // Key repeat.
+        let act = st.on_key(0x86, 0x6E, 0, 0, true);
+        assert_eq!(act.sends, vec![(Event::down(Key::Vk(0xA2)), MAGIC_REMAP)]);
+        echo(&mut st, &act);
+        // C while held is Ctrl+C: the Ctrl+C hotkey fires.
+        let act = st.on_key(0x43, 0x2E, 0, 0, true);
+        assert!(act.msgs.contains(&HookMsg::Fire(9)), "Ctrl+C was seen: {:?}", act.msgs);
+        st.on_key(0x43, 0x2E, 0, 0, false);
+        // Release: F23, LShift, LWin.
+        let act = st.on_key(0x86, 0x6E, 0, 0, false);
+        assert!(act.suppress);
+        assert_eq!(act.sends, vec![(Event::up(Key::Vk(0xA2)), MAGIC_REMAP)]);
+        echo(&mut st, &act);
+        for vk in [0xA0, 0x5B] {
+            let act = st.on_key(vk, 0, 0, 0, false);
+            assert!(act.suppress && act.sends.is_empty(), "the second release of {vk:#x} is kept from the apps");
+            assert!(!act.mask);
+        }
+        assert_eq!(st.mods(), 0, "nothing is left held");
+        // Win on its own works again.
+        assert!(!st.on_key(0x5B, 0x5B, 0, 0, true).suppress);
+        assert!(!st.on_key(0x5B, 0x5B, 0, 0, false).suppress);
     }
 }

@@ -93,7 +93,7 @@ fn snippets(log: &mut Vec<String>) -> R {
 fn remaps(log: &mut Vec<String>) -> R {
     let mut r = Remapper::new(&[Remap {
         id: 1,
-        from: Key::Vk(0x14),
+        from: Key::Vk(0x14).into(),
         to: RemapTo::Key(Key::Vk(0x1B)),
         enabled: true,
         scope: Scope::default(),
@@ -103,6 +103,25 @@ fn remaps(log: &mut Vec<String>) -> R {
     let out = r.on_event(Event::down(Key::Vk(0x14)), &app).ok_or("CapsLock was not remapped")?;
     check(out == vec![Event::down(Key::Vk(0x1B))], "CapsLock acts as Esc")?;
     log.push("remaps: CapsLock becomes Esc while held".into());
+
+    // The Copilot key (Win+Shift+F23) as Left Ctrl, from a PowerToys file.
+    let items = crate::powertoys::parse(r#"{"remapShortcuts":{"global":[{"originalKeys":"91;160;134","exactMatch":false,"operationType":0,"newRemapKeys":"162"}]}}"#)?;
+    let mut lib = Library::default();
+    crate::powertoys::apply(&items, &[true], &mut lib);
+    check(lib.remaps.len() == 1 && lib.remaps[0].from.is_copilot(), "the PowerToys Copilot remap is read")?;
+    let mut r = Remapper::new(&lib.remaps);
+    let mut feed = |e: Event| {
+        r.observe(e);
+        r.on_event(e, &app)
+    };
+    feed(Event::down(Key::Vk(0x5B)));
+    feed(Event::down(Key::Vk(0xA0)));
+    let out = feed(Event::down(Key::Vk(0x86))).ok_or("the Copilot key was not remapped")?;
+    check(out.last() == Some(&Event::down(Key::Vk(0xA2))), "the Copilot key holds Left Ctrl")?;
+    check(out.contains(&Event::up(Key::Vk(0x5B))) && out.contains(&Event::down(Key::Vk(0xE8))), "Win is let go of behind a harmless key")?;
+    check(feed(Event::up(Key::Vk(0x86))) == Some(vec![Event::up(Key::Vk(0xA2))]), "Left Ctrl is let go of")?;
+    check(feed(Event::up(Key::Vk(0x5B))) == Some(vec![]), "the real Win release is kept from the apps")?;
+    log.push("remaps: the Copilot key becomes Left Ctrl, without the Start menu".into());
     Ok(())
 }
 
@@ -177,6 +196,6 @@ mod tests {
     #[test]
     fn selftest_passes() {
         let log = super::run_all().unwrap();
-        assert_eq!(log.len(), 6);
+        assert_eq!(log.len(), 7);
     }
 }

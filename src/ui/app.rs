@@ -290,6 +290,14 @@ impl App {
                     self.snippets.selected = Some(s.id);
                 }
             }
+            "powertoys" | "import-powertoys" => {
+                self.tab = Tab::Remaps;
+                if self.demo {
+                    // Shown as for someone importing for the first time.
+                    self.data.library.remaps.retain(|r| !r.from.is_copilot());
+                }
+                super::remaps::open_powertoys_import(self);
+            }
             "recorder" => {
                 self.tab = Tab::Recorder;
                 if self.demo && self.shot.is_some() && lock(&self.shared.recorder).result.is_none() {

@@ -1,6 +1,6 @@
 [package]
 name = "macroforge"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 description = "Automation for Windows: hotkeys, text expansion, key remapping, mouse and keyboard macros and triggers, with a visual editor"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -29,8 +29,9 @@ winreg = "0.52"
 rfd = { version = "0.15", default-features = false }
 # Regular expressions: clipboard transforms, conditions, window matching.
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
-# Local date and time for placeholders and schedules.
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Dates and times for placeholders, schedules and the run log (civil times
+# only: the local time comes from Windows, so no time zone database is needed).
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 # The optional embedded script language (MIT / Apache-2.0).
 rhai = { version = "1", default-features = false, features = ["std", "no_module", "no_custom_syntax"] }
 

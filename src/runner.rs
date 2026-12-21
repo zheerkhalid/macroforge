@@ -306,7 +306,7 @@ pub fn perform_expansion(b: &dyn Backend, lib: &Library, snippet: &Snippet, x: &
             vars: &vars,
             snippet: &lookup,
             fields: &fields,
-            random_seed: b.now().and_utc().timestamp_millis() as u64 ^ snippet.id,
+            random_seed: crate::template::epoch_millis(b.now()) ^ snippet.id,
         },
     );
     let text = apply_case(&rendered.text, x.case);
@@ -657,7 +657,7 @@ impl Runner {
                             vars: &vars,
                             snippet: &lookup,
                             fields: &fields,
-                            random_seed: b.now().and_utc().timestamp_millis() as u64 + i as u64,
+                            random_seed: crate::template::epoch_millis(b.now()) + i as u64,
                         },
                     )
                 };
@@ -1182,7 +1182,7 @@ mod tests {
         assert_eq!(st.windows[0].rect, crate::backend::Rect::new(0, 0, 960, 1040));
         drop(st);
         // The 2 s wait at double speed took 1 s.
-        assert_eq!((fake.now() - start).num_milliseconds(), 1000);
+        assert_eq!(fake.now().duration_since(start).as_millis(), 1000);
         // A window that never appears times out with a clear message.
         let (_, res, _) = run(vec![Step::WaitWindow {
             window: WindowMatch::Title("Nope".into()),

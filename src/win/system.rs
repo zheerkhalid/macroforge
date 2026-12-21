@@ -90,6 +90,23 @@ pub fn idle_seconds() -> u64 {
     }
 }
 
+/// The local date and time, as Windows keeps it (its own time zone and
+/// daylight saving rules).
+pub fn local_now() -> jiff::civil::DateTime {
+    // SAFETY: a plain query into a local.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    jiff::civil::DateTime::new(
+        t.wYear as i16,
+        t.wMonth as i8,
+        t.wDay as i8,
+        t.wHour as i8,
+        t.wMinute as i8,
+        t.wSecond as i8,
+        t.wMilliseconds as i32 * 1_000_000,
+    )
+    .unwrap_or_default()
+}
+
 /// Whether MacroForge runs with administrator rights.
 pub fn elevated() -> bool {
     // SAFETY: the token handle is closed before returning.

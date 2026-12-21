@@ -108,7 +108,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     for r in &lib.remaps {
         rows.push(Row {
-            keys: crate::keys::key_name(r.from),
+            keys: r.from.describe(),
             what: format!("Acts as {}", r.describe_to()),
             kind: "Remap".into(),
             scope: r.scope.describe(),

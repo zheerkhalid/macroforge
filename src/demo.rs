@@ -5,7 +5,8 @@ use crate::keys::{Hotkey, Key, PressKind};
 use crate::model::*;
 use crate::recorder::{RecEvent, Recorded};
 use crate::runlog::{Entry, Outcome, RunLog};
-use chrono::{Duration, NaiveDate, NaiveDateTime};
+use jiff::civil::{date, DateTime as NaiveDateTime};
+use jiff::SignedDuration;
 
 fn hotkey(keys: &str) -> Trigger {
     Trigger::Hotkey {
@@ -253,11 +254,12 @@ pub fn library() -> Library {
     }
 
     // Remaps.
-    let remaps: [(Key, RemapTo, &str); 4] = [
-        (Key::Vk(0x14), RemapTo::Key(Key::Vk(0x1B)), "CapsLock is Esc (and a prefix key)"),
-        (Key::Vk(0x5D), RemapTo::Key(Key::Vk(0xA3)), "Menu key is a second right Ctrl"),
-        (Key::MouseX1, RemapTo::Shortcut("Ctrl+C".into()), "Back button copies"),
-        (Key::Vk(0x2D), RemapTo::Disabled, "No accidental Insert"),
+    let remaps: [(RemapFrom, RemapTo, &str); 5] = [
+        (RemapFrom::COPILOT, RemapTo::Key(Key::Vk(0xA2)), "Copilot key works as Left Ctrl"),
+        (Key::Vk(0x14).into(), RemapTo::Key(Key::Vk(0x1B)), "CapsLock is Esc (and a prefix key)"),
+        (Key::Vk(0x5D).into(), RemapTo::Key(Key::Vk(0xA3)), "Menu key is a second right Ctrl"),
+        (Key::MouseX1.into(), RemapTo::Shortcut("Ctrl+C".into()), "Back button copies"),
+        (Key::Vk(0x2D).into(), RemapTo::Disabled, "No accidental Insert"),
     ];
     for (from, to, note) in remaps {
         let id = lib.new_id();
@@ -270,7 +272,7 @@ pub fn library() -> Library {
             note: note.into(),
         });
     }
-    if let Some(r) = lib.remaps.get_mut(2) {
+    if let Some(r) = lib.remaps.get_mut(3) {
         r.scope = Scope {
             mode: ScopeMode::NotIn,
             apps: vec!["chrome.exe".into(), "msedge.exe".into()],
@@ -280,14 +282,12 @@ pub fn library() -> Library {
 }
 
 pub fn now() -> NaiveDateTime {
-    NaiveDate::from_ymd_opt(2026, 12, 5)
-        .and_then(|d| d.and_hms_opt(9, 30, 0))
-        .unwrap_or_default()
+    date(2026, 12, 5).at(9, 30, 0, 0)
 }
 
 pub fn log() -> RunLog {
     let mut log = RunLog::default();
-    let base = now() - Duration::minutes(90);
+    let base = now() - SignedDuration::from_mins(90);
     let rows: [(&str, &str, Outcome, u64, i64); 8] = [
         ("Morning setup", "At 08:45 on weekdays", Outcome::Done, 6420, 0),
         ("Clean up copied text", "Ctrl+Shift+V", Outcome::Done, 180, 12),
@@ -306,7 +306,7 @@ pub fn log() -> RunLog {
     ];
     for (name, trigger, outcome, ms, min) in rows {
         log.push(Entry {
-            time: base + Duration::minutes(min),
+            time: base + SignedDuration::from_mins(min),
             name: name.into(),
             trigger: trigger.into(),
             outcome,

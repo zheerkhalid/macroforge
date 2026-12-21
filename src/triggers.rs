@@ -8,7 +8,7 @@
 //! starting point, so nothing fires for things that were already so.
 
 use crate::model::{app_matches, AppInfo, Macro, Trigger};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use jiff::civil::DateTime as NaiveDateTime;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// What the engine saw. Parts that no trigger needs are left as `None`.
@@ -140,11 +140,11 @@ pub struct TriggerState {
     clip_seq: u32,
     net_up: bool,
     folders: HashMap<String, BTreeSet<String>>,
-    last_minute: Option<(i32, u32, u32, u32)>,
+    last_minute: Option<(i16, i16, i8, i8)>,
     every_last: HashMap<(u64, usize), NaiveDateTime>,
     /// The day and time each clock trigger last fired: when the clock is
     /// put back (daylight saving ends), the same time does not fire twice.
-    schedule_fired: HashMap<(u64, usize), (chrono::NaiveDate, u32, u32)>,
+    schedule_fired: HashMap<(u64, usize), (jiff::civil::Date, u32, u32)>,
     idle_fired: HashSet<(u64, usize)>,
 }
 
@@ -177,7 +177,7 @@ impl TriggerState {
         let procs_now = obs.processes.clone();
         let front_now = obs.front.as_ref().map(|a| a.exe.to_lowercase());
         let drives_now = obs.drives.clone();
-        let minute = obs.now.map(|n| (n.year(), n.ordinal(), n.hour(), n.minute()));
+        let minute = obs.now.map(|n| (n.year(), n.day_of_year(), n.hour(), n.minute()));
         let new_minute = minute.is_some() && minute != self.last_minute;
 
         for m in &macros {
@@ -226,8 +226,8 @@ impl TriggerState {
                     Trigger::Schedule { time, days } => {
                         let (Some(now), true) = (obs.now, new_minute) else { continue };
                         let Some((h, mi)) = parse_time(time) else { continue };
-                        let day = now.weekday().num_days_from_monday();
-                        if now.hour() == h && now.minute() == mi && days & (1 << day) != 0 {
+                        let day = now.weekday().to_monday_zero_offset();
+                        if now.hour() as u32 == h && now.minute() as u32 == mi && days & (1 << day) != 0 {
                             let stamp = (now.date(), h, mi);
                             if self.schedule_fired.insert((m.id, idx), stamp) != Some(stamp) {
                                 fire(&mut out, m, t, vec![]);
@@ -245,7 +245,7 @@ impl TriggerState {
                             continue;
                         }
                         let every = (*minutes).max(1) as i64 * 60;
-                        if (now - last).num_seconds() >= every {
+                        if now.duration_since(last).as_secs() >= every {
                             self.every_last.insert(key, now);
                             fire(&mut out, m, t, vec![]);
                         }
@@ -332,11 +332,10 @@ impl TriggerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
 
     fn at(h: u32, m: u32, s: u32) -> NaiveDateTime {
         // 2026-12-07 is a Monday.
-        NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_opt(h, m, s).unwrap()
+        jiff::civil::date(2026, 12, 7).at(h as i8, m as i8, s as i8, 0)
     }
 
     fn mac(id: u64, t: Trigger) -> Macro {
@@ -461,7 +460,7 @@ mod tests {
         let f = st.update(&obs(at(1, 35, 1)), &ms, false);
         assert_eq!(f.iter().map(|f| f.macro_id).collect::<Vec<_>>(), vec![2]);
         // The next day 01:30 fires again.
-        let next = at(1, 30, 0) + chrono::Duration::days(1);
+        let next = at(1, 30, 0) + jiff::SignedDuration::from_hours(24);
         let f = st.update(&obs(next), &ms, false);
         assert!(f.iter().any(|f| f.macro_id == 1));
     }

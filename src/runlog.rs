@@ -1,7 +1,7 @@
 //! The list of macro runs: when, which macro, what started it, how it ended.
 //! Only names and results are kept, never typed text or keystrokes.
 
-use chrono::NaiveDateTime;
+use jiff::civil::DateTime as NaiveDateTime;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
@@ -68,7 +68,7 @@ impl RunLog {
 pub fn line(e: &Entry) -> String {
     format!(
         "{}\t{}\t{}\t{}\t{} ms",
-        e.time.format("%Y-%m-%d %H:%M:%S"),
+        e.time.strftime("%Y-%m-%d %H:%M:%S"),
         e.name.replace(['\t', '\n'], " "),
         e.trigger.replace(['\t', '\n'], " "),
         e.outcome.label().replace(['\t', '\n'], " "),
@@ -94,11 +94,10 @@ pub fn append_file(dir: &Path, e: &Entry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
 
     #[test]
     fn keeps_the_newest_and_formats_lines() {
-        let t = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        let t = jiff::civil::date(2026, 12, 5).at(10, 0, 0, 0);
         let mut log = RunLog::default();
         for i in 0..(KEEP + 3) {
             log.push(Entry {

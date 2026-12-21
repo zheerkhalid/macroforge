@@ -17,7 +17,7 @@ pub const MAGIC_REMAP: usize = 0x4D46_524D;
 
 /// An unassigned key code, pressed so that releasing Win or Alt does not
 /// open the Start menu or the menu bar.
-pub const MASK_VK: u16 = 0xE8;
+pub const MASK_VK: u16 = crate::remap::MASK_VK;
 
 fn key_input(vk: u16, up: bool, tag: usize) -> INPUT {
     let vk = match vk {

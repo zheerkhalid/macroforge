@@ -3,6 +3,23 @@
 All notable changes to MacroForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-21
+
+### Added
+
+- **Shortcuts as the source of a remap.** A remap can now start from a key pressed with modifiers, not only from a single key, and become a key (held as long as the shortcut's key is held), a shortcut, or nothing. The modifiers of the shortcut are let go of for the apps (behind a harmless key, so releasing Win or Alt does not open the Start menu or a menu bar) and their real release is kept from the apps later. Other modifiers held at the same time stay down, and the remap also works with them held.
+- **The Copilot key** as a ready-made source: pick "Copilot key" from the list next to the key field, or press it. Windows receives it as Win+Shift+F23; MacroForge explains this on the page. When there is no Copilot remap yet, the page offers "Make it Left Ctrl" and "Make it Right Ctrl" in one click. As Ctrl it is held as long as the key is held, so Ctrl+C, Ctrl+click and the rest work.
+- **Import from PowerToys Keyboard Manager** (Key remapping page). Reads the active configuration (only reads) and shows every remap before importing: key remaps, shortcut remaps (global and per app, which become per-app remaps), keys and shortcuts that type text, start a program or open an address (these become macros in a "PowerToys" folder), and two-key chords (macros with a two-step hotkey). What cannot be brought over is marked with the reason, and remaps already in MacroForge are left out. When PowerToys is running, the preview says so and reminds you to switch the same remaps off there.
+- The key fields on the remapping page keep what you type until it is a valid key, and have a list of common keys.
+
+### Security
+
+- The date and time library chrono, now unmaintained (RUSTSEC-2026-0543), is replaced by jiff. The local time now comes straight from Windows. Date placeholders such as `{date:%A %-d %B %Y}` give the same text as before.
+
+### Changed
+
+- The "from" key of a remap is now saved as text that may hold modifiers ("Shift+Win+F23"). Files from 1.0 load unchanged and single-key remaps are saved exactly as before. MacroForge 1.0 cannot read a library that has a shortcut-source remap in it.
+
 ## [1.0.2] - 2026-12-19
 
 ### Security

@@ -223,7 +223,7 @@ fn scenario() -> bool {
         snippets: lib.snippets.iter().map(Entry::from_snippet).collect(),
         remaps: vec![Remap {
             id: 2,
-            from: Key::Vk(0x86), // F23
+            from: Key::Vk(0x86).into(), // F23
             to: RemapTo::Key(Key::Vk(0x08)), // Backspace
             enabled: true,
             scope: Scope::default(),

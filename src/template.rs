@@ -15,8 +15,8 @@
 //! | `{random:1-6}` | a whole number in that range |
 //! | `{{` `}}` | literal braces |
 
-use chrono::format::{Item, StrftimeItems};
-use chrono::{Duration, NaiveDateTime};
+use jiff::civil::DateTime as NaiveDateTime;
+use jiff::SignedDuration;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -195,18 +195,15 @@ pub fn parse(text: &str) -> Vec<Token> {
     out
 }
 
+/// Milliseconds since 1970 of a local time (a seed for random numbers).
+pub fn epoch_millis(t: NaiveDateTime) -> u64 {
+    t.duration_since(jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0)).as_millis() as u64
+}
+
 /// Formats a time with a strftime pattern; an invalid pattern gives an error text
 /// instead of a crash.
 pub fn format_time(t: &NaiveDateTime, pattern: &str) -> String {
-    let items: Vec<Item> = StrftimeItems::new(pattern).collect();
-    if items.iter().any(|i| matches!(i, Item::Error)) {
-        return format!("[bad date format {pattern}]");
-    }
-    let mut s = String::new();
-    if write!(s, "{}", t.format_with_items(items.into_iter())).is_err() {
-        return format!("[bad date format {pattern}]");
-    }
-    s
+    jiff::fmt::strtime::format(pattern, *t).unwrap_or_else(|_| format!("[bad date format {pattern}]"))
 }
 
 /// What the text is rendered with.
@@ -313,7 +310,7 @@ fn render_into(
                 offset_secs,
                 format,
             } => {
-                let at = env.now + Duration::seconds(offset_secs);
+                let at = env.now.checked_add(SignedDuration::from_secs(offset_secs)).unwrap_or(env.now);
                 let pattern = format.unwrap_or_else(|| {
                     match kind {
                         DateKind::Date => "%Y-%m-%d",
@@ -384,7 +381,7 @@ pub fn render_simple(
             vars,
             snippet: &none,
             fields: &fields,
-            random_seed: now.and_utc().timestamp_nanos_opt().unwrap_or(1) as u64,
+            random_seed: (now.duration_since(jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0)).as_nanos() as u64).max(1),
         },
     )
     .text
@@ -410,13 +407,8 @@ pub const INSERTABLE: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
-
     fn now() -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 12, 5)
-            .unwrap()
-            .and_hms_opt(14, 30, 5)
-            .unwrap()
+        jiff::civil::date(2026, 12, 5).at(14, 30, 5, 0)
     }
 
     fn env_render(text: &str, fields: &HashMap<String, String>) -> Rendered {
@@ -450,6 +442,9 @@ mod tests {
         assert_eq!(env_render("{datetime}", &f).text, "2026-12-05 14:30");
         assert_eq!(env_render("{date+1d}", &f).text, "2026-12-06");
         assert_eq!(env_render("{date-1w:%A}", &f).text, "Saturday");
+        assert_eq!(env_render("{date:%A %-d %B %Y}", &f).text, "Saturday 5 December 2026");
+        assert_eq!(env_render("{time:%H:%M:%S}", &f).text, "14:30:05");
+        assert_eq!(env_render("{date+1d:%a %d %b}", &f).text, "Sun 06 Dec");
         assert_eq!(env_render("{time+90m}", &f).text, "16:00");
         assert!(env_render("{date:%Q}", &f).text.contains("bad date format"));
     }

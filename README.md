@@ -13,7 +13,7 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-8.4%20MB-0B7D6F?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-8.8%20MB-0B7D6F?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,7 +22,7 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No admin" src="https://img.shields.io/badge/admin-not%20needed-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-118%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-136%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -50,7 +50,9 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
 > - a mouse click
 > - the fill-in dialog
 >
-> The tray icon, the `--run` handover and the run log were checked by starting the real program. The other actions (window steps, picture search, triggers such as USB drives and the network) are covered by `--selftest` and 117 unit tests against a pretend PC, not yet by everyday use. Reports are welcome.
+> **New in 1.1.0, not tested yet on a real Copilot keyboard:** the Copilot key remap and the PowerToys import. The key events of the Copilot key (Win+Shift+F23: press, key repeat, release in any order, Shift held by hand, Ctrl+C while it is held) are checked by unit tests against the remapping logic and the hook's decisions, and the import by tests with sample PowerToys files. Reports are welcome.
+>
+> The tray icon, the `--run` handover and the run log were checked by starting the real program. The other actions (window steps, picture search, triggers such as USB drives and the network) are covered by `--selftest` and 135 unit tests against a pretend PC, not yet by everyday use. Reports are welcome.
 
 ## ✨ Features
 
@@ -97,6 +99,8 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
 
 ### 🔁 Remaps and the recorder
 - A key to another key (held as long as you hold it), to a shortcut, or switched off, everywhere or per app
+- **A shortcut as the source too**, such as the **Copilot key** (Windows receives it as Win+Shift+F23): make it a Ctrl key again in two clicks, without the Start menu or Copilot popping up
+- **Import from PowerToys Keyboard Manager**: a preview of every remap, with what cannot be brought over marked; PowerToys' files are only read
 - No driver and no restart; nothing changes after you quit
 - **Record** keys and clicks with their timing; typing becomes one step
 - Edit every recorded step, set the speed and the number of repeats
@@ -171,6 +175,10 @@ MacroForge runs macros from hotkeys, mouse buttons, the time of day or things th
 <td width="50%" align="center"><b>About</b><br><img src="docs/screenshots/about.png" alt="About" /></td>
 <td width="50%" align="center"><b>Light theme</b><br><img src="docs/screenshots/light-theme.png" alt="Light theme" /></td>
 </tr>
+<tr>
+<td width="50%" align="center"><b>Import from PowerToys Keyboard Manager</b><br><img src="docs/screenshots/powertoys-import.png" alt="Import from PowerToys Keyboard Manager" /></td>
+<td width="50%" align="center"></td>
+</tr>
 </table>
 
 <sub>Screenshots use the built-in demo mode (<code>MacroForge.exe --demo</code>), with invented macros on a pretend PC.</sub>
@@ -183,7 +191,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/macroforge/r
 |---|---|
 | `MacroForge-Setup.exe` | Installer with shortcuts, an optional start-with-Windows entry and an uninstaller |
 | `MacroForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `MacroForge.exe` | The bare 8.4 MB EXE |
+| `MacroForge.exe` | The bare 8.8 MB EXE |
 
 MacroForge does not need administrator rights. Your macros, snippets and settings are kept in `%LOCALAPPDATA%\MacroForge` (`macroforge.json`, with a backup of the previous version).
 

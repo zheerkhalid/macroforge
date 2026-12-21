@@ -8,7 +8,8 @@ use crate::keys::{key_name, modifier_of_vk, Key, MOD_CTRL};
 use crate::matcher::Event;
 use crate::model::{Sound, SystemAction, WindowOp};
 use crate::template::FieldSpec;
-use chrono::{Duration, NaiveDate, NaiveDateTime};
+use jiff::civil::{date, DateTime as NaiveDateTime};
+use jiff::SignedDuration;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -65,9 +66,7 @@ impl FakeBackend {
                 answers: VecDeque::new(),
                 confirm: true,
                 files: HashSet::new(),
-                now: NaiveDate::from_ymd_opt(2026, 12, 5)
-                    .and_then(|d| d.and_hms_opt(9, 30, 0))
-                    .expect("date"),
+                now: date(2026, 12, 5).at(9, 30, 0, 0),
                 text: Vec::new(),
                 caret: 0,
                 held: HashSet::new(),
@@ -371,7 +370,7 @@ impl Backend for FakeBackend {
 
     fn sleep(&self, ms: u64) {
         let mut s = self.state();
-        s.now += Duration::milliseconds(ms as i64);
+        s.now += SignedDuration::from_millis(ms as i64);
     }
 }
 
@@ -398,6 +397,6 @@ mod tests {
         assert_eq!(b.text(), "helX!l");
         let before = b.now();
         b.sleep(1500);
-        assert_eq!((b.now() - before).num_milliseconds(), 1500);
+        assert_eq!(b.now().duration_since(before).as_millis(), 1500);
     }
 }
