@@ -134,11 +134,14 @@ pub fn parse_time(text: &str) -> Option<(u32, u32)> {
 #[derive(Default)]
 pub struct TriggerState {
     started: bool,
-    processes: BTreeSet<String>,
-    front_exe: String,
-    drives: BTreeSet<char>,
-    clip_seq: u32,
-    net_up: bool,
+    // What the last look saw. `None` until it was looked at: a trigger needs
+    // something to compare with, or a macro switched on later would take
+    // every running app and every drive for new.
+    processes: Option<BTreeSet<String>>,
+    front_exe: Option<String>,
+    drives: Option<BTreeSet<char>>,
+    clip_seq: Option<u32>,
+    net_up: Option<bool>,
     folders: HashMap<String, BTreeSet<String>>,
     last_minute: Option<(i16, i16, i8, i8)>,
     every_last: HashMap<(u64, usize), NaiveDateTime>,
@@ -156,7 +159,33 @@ impl TriggerState {
     /// Takes the current clipboard as already seen (after MacroForge itself
     /// changed it, so a clipboard macro does not set itself off again).
     pub fn accept_clipboard(&mut self, seq: u32) {
-        self.clip_seq = seq;
+        self.clip_seq = Some(seq);
+    }
+
+    /// Forgets what is not being watched (no macro needs it now, or triggers
+    /// are off), so that old looks are never compared with later ones.
+    pub fn forget_unwatched(&mut self, needs: &Needs) {
+        if !needs.processes {
+            self.processes = None;
+        }
+        if !needs.front {
+            self.front_exe = None;
+        }
+        if !needs.drives {
+            self.drives = None;
+        }
+        if !needs.clipboard {
+            self.clip_seq = None;
+        }
+        if !needs.network {
+            self.net_up = None;
+        }
+        if !needs.folders {
+            self.folders.clear();
+        }
+        if !needs.any() {
+            self.every_last.clear();
+        }
     }
 
     /// Compares with the previous look. `login` is true for the first look
@@ -189,14 +218,11 @@ impl TriggerState {
                         }
                     }
                     Trigger::AppStart { app } | Trigger::AppClose { app } => {
-                        let Some(now) = &procs_now else { continue };
-                        if first {
-                            continue;
-                        }
+                        let (Some(now), Some(was)) = (&procs_now, &self.processes) else { continue };
                         let matched = |set: &BTreeSet<String>| {
                             set.iter().find(|p| app_matches(app, &AppInfo::new(p, ""))).cloned()
                         };
-                        let before = matched(&self.processes);
+                        let before = matched(was);
                         let after = matched(now);
                         match t {
                             Trigger::AppStart { .. } if before.is_none() => {
@@ -213,8 +239,8 @@ impl TriggerState {
                         }
                     }
                     Trigger::AppFocus { app } => {
-                        let (Some(front), Some(exe)) = (&obs.front, &front_now) else { continue };
-                        if !first && *exe != self.front_exe && app_matches(app, front) {
+                        let (Some(front), Some(exe), Some(was)) = (&obs.front, &front_now, &self.front_exe) else { continue };
+                        if exe != was && app_matches(app, front) {
                             fire(
                                 &mut out,
                                 m,
@@ -261,25 +287,25 @@ impl TriggerState {
                         }
                     }
                     Trigger::UsbDrive => {
-                        let (Some(now), false) = (&drives_now, first) else { continue };
-                        for d in now.difference(&self.drives) {
+                        let (Some(now), Some(was)) = (&drives_now, &self.drives) else { continue };
+                        for d in now.difference(was) {
                             fire(&mut out, m, t, vec![("drive".into(), format!("{d}:"))]);
                         }
                     }
                     Trigger::ClipboardChange => {
-                        let (Some(seq), false) = (obs.clipboard_seq, first) else { continue };
-                        if seq != self.clip_seq {
+                        let (Some(seq), Some(was)) = (obs.clipboard_seq, self.clip_seq) else { continue };
+                        if seq != was {
                             fire(&mut out, m, t, vec![]);
                         }
                     }
                     Trigger::NetworkConnect => {
-                        let (Some(up), false) = (obs.net_up, first) else { continue };
-                        if up && !self.net_up {
+                        let (Some(up), Some(was)) = (obs.net_up, self.net_up) else { continue };
+                        if up && !was {
                             fire(&mut out, m, t, vec![]);
                         }
                     }
                     Trigger::FileCreated { folder, pattern } => {
-                        let (Some(now), false) = (obs.folders.get(folder), first) else { continue };
+                        let Some(now) = obs.folders.get(folder) else { continue };
                         let Some(before) = self.folders.get(folder) else { continue };
                         for name in now.difference(before) {
                             if glob_match(pattern, name) {
@@ -301,21 +327,12 @@ impl TriggerState {
             }
         }
 
-        if let Some(p) = procs_now {
-            self.processes = p;
-        }
-        if let Some(f) = front_now {
-            self.front_exe = f;
-        }
-        if let Some(d) = drives_now {
-            self.drives = d;
-        }
-        if let Some(s) = obs.clipboard_seq {
-            self.clip_seq = s;
-        }
-        if let Some(n) = obs.net_up {
-            self.net_up = n;
-        }
+        // Not everything is looked at every time: keep the last look.
+        self.processes = procs_now.or(self.processes.take());
+        self.front_exe = front_now.or(self.front_exe.take());
+        self.drives = drives_now.or(self.drives.take());
+        self.clip_seq = obs.clipboard_seq.or(self.clip_seq);
+        self.net_up = obs.net_up.or(self.net_up);
         for (k, v) in &obs.folders {
             self.folders.insert(k.clone(), v.clone());
         }
@@ -509,5 +526,36 @@ mod tests {
         assert!(n.drives && n.clock && !n.processes);
         let ms = vec![mac(1, Trigger::FileCreated { folder: "D:\\x".into(), pattern: String::new() })];
         assert_eq!(watched_folders(&ms), vec!["D:\\x".to_string()]);
+    }
+
+    #[test]
+    fn triggers_switched_on_later_start_from_what_is_there() {
+        let idle = vec![mac(9, Trigger::Idle { seconds: 60 })];
+        let ms = vec![
+            mac(1, Trigger::AppStart { app: "calc.exe".into() }),
+            mac(2, Trigger::UsbDrive),
+            mac(3, Trigger::ClipboardChange),
+            mac(4, Trigger::NetworkConnect),
+            mac(5, Trigger::AppFocus { app: "calc.exe".into() }),
+        ];
+        let mut st = TriggerState::new();
+        st.update(&Observation::default(), &idle, false);
+        let mut o = Observation {
+            processes: procs(&["calc.exe"]),
+            front: Some(AppInfo::new("calc.exe", "")),
+            drives: Some(['C', 'D'].into_iter().collect()),
+            clipboard_seq: Some(77),
+            net_up: Some(true),
+            ..Default::default()
+        };
+        assert!(st.update(&o, &ms, false).is_empty(), "nothing changed, it was only looked at");
+        // Off for a while, with changes meanwhile, and on again.
+        st.forget_unwatched(&Needs::default());
+        o.clipboard_seq = Some(99);
+        o.drives = Some(['C', 'D', 'E'].into_iter().collect());
+        assert!(st.update(&o, &ms, false).is_empty());
+        o.clipboard_seq = Some(100);
+        let ids: Vec<u64> = st.update(&o, &ms, false).iter().map(|f| f.macro_id).collect();
+        assert_eq!(ids, vec![3]);
     }
 }

@@ -715,11 +715,13 @@ impl Core {
             (d.settings.enabled && d.settings.triggers_on, d.library.clone())
         };
         if !enabled {
+            self.triggers.forget_unwatched(&triggers::Needs::default());
             return;
         }
         let active: Vec<&crate::model::Macro> = lib.active_macros().collect();
         let needs = triggers::needs(active.iter().copied());
         let has_login = active.iter().any(|m| m.triggers.iter().any(|t| matches!(t, crate::model::Trigger::Login)));
+        self.triggers.forget_unwatched(&needs);
         if !needs.any() && !has_login {
             return;
         }

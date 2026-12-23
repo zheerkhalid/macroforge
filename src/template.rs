@@ -93,7 +93,8 @@ fn parse_placeholder(inner: &str) -> Option<Token> {
         ("time", DateKind::Time),
     ] {
         if let Some(rest) = lower.strip_prefix(word) {
-            let offset_secs = parse_offset(rest)?;
+            // `{timeout}` or `{date_text}` is a variable, not a date.
+            let Some(offset_secs) = parse_offset(rest) else { continue };
             return Some(Token::Date {
                 kind,
                 offset_secs,
@@ -511,5 +512,13 @@ mod tests {
             assert_eq!(toks.len(), 1, "{t}");
             assert!(!matches!(toks[0], Token::Text(_)), "{t}");
         }
+    }
+
+    #[test]
+    fn variables_may_start_with_date_or_time() {
+        for name in ["timeout", "timestamp", "datestamp", "date_text"] {
+            assert_eq!(parse(&format!("{{{name}}}")), vec![Token::Var(name.to_string())], "{name}");
+        }
+        assert!(matches!(parse("{date+1d}")[..], [Token::Date { .. }]));
     }
 }

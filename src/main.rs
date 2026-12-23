@@ -111,10 +111,13 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
 
-    let data = Data::load(&data_dir);
+    let (data, load_note) = Data::load_checked(&data_dir);
     let mut shared = Shared::new(data_dir.clone(), data, false, Box::new(macroforge::startup::Registry::default()));
     shared.taken = Box::new(macroforge::win::registered_elsewhere);
     let shared = Arc::new(shared);
+    if let Some(note) = load_note {
+        shared.toast(note, true);
+    }
     // The installer may have added the start-with-Windows entry: the switch
     // follows it. When the switch is on, the entry is refreshed (the program
     // may have moved).

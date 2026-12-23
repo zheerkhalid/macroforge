@@ -140,20 +140,66 @@ pub fn starter_library() -> Library {
     lib
 }
 
+const BACKUP: &str = "macroforge.backup.json";
+
+/// Reads the data text; editors may have put a byte order mark before it.
+fn parse_data(bytes: &[u8]) -> Option<Data> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice(bytes).ok()
+}
+
 impl Data {
     /// Reads the data file; a missing file gives the starter content, an
     /// unreadable one is kept aside and replaced with defaults.
     pub fn load(dir: &Path) -> Data {
+        Data::load_checked(dir).0
+    }
+
+    /// The saved data, and what to tell the user when it could not be used.
+    /// A file that cannot be read is moved aside, never written over, and the
+    /// backup of the previous save is used.
+    pub fn load_checked(dir: &Path) -> (Data, Option<String>) {
         let path = dir.join(FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<Data>(&text) {
-                Ok(d) => d,
-                Err(_) => {
-                    let _ = std::fs::copy(&path, dir.join("macroforge.unreadable.json"));
-                    Data::default()
+        let backup = dir.join(BACKUP);
+        let mut read = std::fs::read(&path);
+        for _ in 0..10 {
+            // Another program (a virus scanner, a sync tool) may have it for a moment.
+            match &read {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    read = std::fs::read(&path);
                 }
+                _ => break,
+            }
+        }
+        let why = match read {
+            Ok(bytes) => match parse_data(&bytes) {
+                Some(d) => return (d, None),
+                None => "is damaged",
             },
-            Err(_) => Data::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match std::fs::read(&backup).ok().and_then(|b| parse_data(&b)) {
+                    Some(d) => (d, Some("The data file was missing. The backup of the previous save is used.".into())),
+                    None => (Data::default(), None),
+                };
+            }
+            Err(_) => "could not be read",
+        };
+        let kept = (0..1000)
+            .map(|n| match n {
+                0 => "macroforge.unreadable.json".to_string(),
+                n => format!("macroforge.unreadable-{n}.json"),
+            })
+            .find(|n| !dir.join(n).exists())
+            .unwrap_or_default();
+        let kept = if std::fs::rename(&path, dir.join(&kept)).is_ok() {
+            format!(" It was kept as {kept}.")
+        } else {
+            String::new()
+        };
+        match std::fs::read(&backup).ok().and_then(|b| parse_data(&b)) {
+            Some(d) => (d, Some(format!("The data file {why}.{kept} The backup of the previous save is used."))),
+            None => (Data::default(), Some(format!("The data file {why}.{kept} MacroForge starts with its first-time content."))),
         }
     }
 
@@ -166,7 +212,7 @@ impl Data {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, text)?;
         if path.exists() {
-            let _ = std::fs::copy(&path, dir.join("macroforge.backup.json"));
+            let _ = std::fs::copy(&path, dir.join(BACKUP));
         }
         std::fs::rename(&tmp, &path)
     }
@@ -333,9 +379,20 @@ mod tests {
         assert!(dir.join("macroforge.backup.json").exists());
         assert_eq!(Data::load(&dir), d);
         std::fs::write(dir.join(FILE), "{ not json").unwrap();
-        let back = Data::load(&dir);
-        assert_eq!(back.settings, Settings::default());
-        assert!(dir.join("macroforge.unreadable.json").exists());
+        let (back, note) = Data::load_checked(&dir);
+        assert_eq!(back, d, "the backup is used");
+        assert!(note.unwrap().contains("macroforge.unreadable.json"));
+        assert_eq!(std::fs::read_to_string(dir.join("macroforge.unreadable.json")).unwrap(), "{ not json");
+        // Not even text; the earlier copy is not written over. No backup either.
+        std::fs::write(dir.join(FILE), [0xFFu8, 0xFE, 0x00]).unwrap();
+        std::fs::write(dir.join(BACKUP), "").unwrap();
+        assert_eq!(Data::load(&dir).settings, Settings::default());
+        assert!(dir.join("macroforge.unreadable-1.json").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("macroforge.unreadable.json")).unwrap(), "{ not json");
+        // Saved by an editor that adds a byte order mark.
+        let text = format!("\u{feff}{}", serde_json::to_string(&d).unwrap());
+        std::fs::write(dir.join(FILE), text).unwrap();
+        assert_eq!(Data::load_checked(&dir), (d, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

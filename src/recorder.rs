@@ -58,17 +58,21 @@ fn wait_step(out: &mut Vec<Step>, gap: u64, opt: &RecordOptions) {
 
 /// Converts recorded input into steps.
 pub fn to_steps(events: &[Recorded], opt: &RecordOptions) -> Vec<Step> {
+    // Mouse moves that are not wanted must not come between a press and its release.
+    let kept: Vec<Recorded>;
+    let events = if opt.mouse_moves {
+        events
+    } else {
+        kept = events.iter().filter(|e| !matches!(e.ev, RecEvent::Move { .. })).copied().collect();
+        &kept[..]
+    };
     let mut out: Vec<Step> = Vec::new();
+    // When the last single click ended, for double clicks.
+    let mut last_click: Option<u64> = None;
     let mut last_t: Option<u64> = None;
     let mut i = 0;
     while i < events.len() {
         let e = events[i];
-        if let RecEvent::Move { .. } = e.ev {
-            if !opt.mouse_moves {
-                i += 1;
-                continue;
-            }
-        }
         if let Some(lt) = last_t {
             wait_step(&mut out, e.t.saturating_sub(lt), opt);
         }
@@ -131,16 +135,20 @@ pub fn to_steps(events: &[Recorded], opt: &RecordOptions) -> Vec<Step> {
                     }
                     if let Some(Recorded {
                         t,
-                        ev: RecEvent::Button { key: k2, down: false, .. },
+                        ev: RecEvent::Button { key: k2, down: false, x: ux, y: uy },
                     }) = events.get(j).copied()
                     {
+                        let far = far || (ux - x).abs() > 4 || (uy - y).abs() > 4;
                         if k2 == key && !far && t - e.t <= CLICK_MS {
                             // A second click right after the first: a double click.
+                            let soon = last_click.is_some_and(|c| e.t.saturating_sub(c) <= DOUBLE_CLICK_MS);
+                            last_click = Some(t);
                             let merged = match out.last_mut() {
                                 Some(Step::Mouse {
                                     action: MouseAction::Click { button: b, count },
                                     pos: MousePos::Screen { x: px, y: py },
-                                }) if *b == button
+                                }) if soon
+                                    && *b == button
                                     && (*px - x).abs() <= 4
                                     && (*py - y).abs() <= 4
                                     && *count == 1 =>
@@ -234,22 +242,42 @@ pub fn tidy(steps: Vec<Step>) -> Vec<Step> {
         steps.remove(0);
     }
     // Keys pressed and not released: add the release at the end.
+    // Releases of keys never pressed in the recording are dropped.
     let mut held: Vec<Key> = Vec::new();
-    for s in &steps {
-        if let Step::Key { key, dir } = s {
-            match dir {
-                KeyDir::Down => {
-                    if !held.contains(key) {
-                        held.push(*key)
-                    }
-                }
-                KeyDir::Up => held.retain(|k| k != key),
-                KeyDir::Press => {}
+    let mut buttons: Vec<MouseButton> = Vec::new();
+    steps.retain(|s| match s {
+        Step::Key { key, dir: KeyDir::Down } => {
+            if !held.contains(key) {
+                held.push(*key);
             }
+            true
         }
-    }
+        Step::Key { key, dir: KeyDir::Up } => {
+            let was = held.contains(key);
+            held.retain(|k| k != key);
+            was
+        }
+        Step::Mouse { action: MouseAction::Down { button }, .. } => {
+            if !buttons.contains(button) {
+                buttons.push(*button);
+            }
+            true
+        }
+        Step::Mouse { action: MouseAction::Up { button }, .. } => {
+            let was = buttons.contains(button);
+            buttons.retain(|b| b != button);
+            was
+        }
+        _ => true,
+    });
     while matches!(steps.last(), Some(Step::Wait { .. })) {
         steps.pop();
+    }
+    for button in buttons {
+        steps.push(Step::Mouse {
+            action: MouseAction::Up { button },
+            pos: MousePos::Current,
+        });
     }
     for k in held.into_iter().rev() {
         steps.push(Step::Key { key: k, dir: KeyDir::Up });
@@ -396,5 +424,35 @@ mod tests {
                 Step::Key { key: SHIFT, dir: KeyDir::Up },
             ]
         );
+    }
+
+    #[test]
+    fn clicks_without_moves_and_timing() {
+        let b = |t, down, x| r(t, RecEvent::Button { key: Key::MouseLeft, down, x, y: 10 });
+        let opt = RecordOptions { mouse_moves: false, timing: false };
+        // Two clicks on the same place, seconds apart: two clicks.
+        let s = to_steps(&[b(0, true, 10), b(50, false, 10), b(4000, true, 10), b(4050, false, 10)], &opt);
+        assert_eq!(s.len(), 2, "{s:?}");
+        let s = to_steps(&[b(0, true, 10), b(50, false, 10), b(200, true, 10), b(250, false, 10)], &opt);
+        assert_eq!(s.len(), 1);
+        // A drag stays a press and a release, though its moves are left out.
+        let s = to_steps(&[b(0, true, 10), r(20, RecEvent::Move { x: 90, y: 10 }), b(200, false, 90)], &opt);
+        assert!(matches!(s[0], Step::Mouse { action: MouseAction::Down { .. }, .. }));
+        assert!(matches!(s[1], Step::Mouse { action: MouseAction::Up { .. }, .. }));
+        // A move while a key is down does not split the key press.
+        let k = |t, down| r(t, RecEvent::Key { key: A, down });
+        let s = to_steps(&[k(0, true), r(10, RecEvent::Move { x: 1, y: 1 }), k(50, false)], &opt);
+        assert_eq!(s, vec![Step::Key { key: A, dir: KeyDir::Press }]);
+    }
+
+    #[test]
+    fn stray_releases_in_the_middle_and_open_buttons() {
+        let s = tidy(vec![
+            Step::Key { key: SHIFT, dir: KeyDir::Press },
+            Step::Key { key: A, dir: KeyDir::Up },
+            Step::Mouse { action: MouseAction::Down { button: MouseButton::Left }, pos: MousePos::Current },
+        ]);
+        assert_eq!(s.len(), 3);
+        assert!(matches!(s[2], Step::Mouse { action: MouseAction::Up { button: MouseButton::Left }, .. }));
     }
 }
