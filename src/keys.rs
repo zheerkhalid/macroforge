@@ -581,6 +581,12 @@ pub fn parse_send(text: &str) -> Result<Vec<SendPart>, String> {
             continue;
         }
         let lower = p.to_lowercase();
+        // "Page Down" and "Volume Up" are keys, not "hold Page".
+        let whole = parse_chord(p).ok().filter(|c| c.prefix.is_none());
+        if let Some(chord) = whole {
+            out.push(SendPart::Press { chord, times: 1 });
+            continue;
+        }
         if let Some(k) = lower.strip_suffix(" down") {
             let key = parse_key(k).ok_or_else(|| format!("\"{}\" is not a key.", k.trim()))?;
             out.push(SendPart::Down(key));
@@ -811,5 +817,13 @@ mod tests {
         let k: Key = serde_json::from_str("\"MouseX2\"").unwrap();
         assert_eq!(k, Key::MouseX2);
         assert!(serde_json::from_str::<Key>("\"Nope\"").is_err());
+    }
+
+    #[test]
+    fn keys_whose_names_end_in_up_or_down() {
+        let press = |t: &str| SendPart::Press { chord: parse_chord(t).unwrap(), times: 1 };
+        assert_eq!(parse_send("Page Down").unwrap(), vec![press("PageDown")]);
+        assert_eq!(parse_send("Ctrl+Page Up, Volume Down").unwrap(), vec![press("Ctrl+PageUp"), press("VolumeDown")]);
+        assert_eq!(parse_send("Shift down, Shift up").unwrap(), vec![SendPart::Down(parse_key("Shift").unwrap()), SendPart::Up(parse_key("Shift").unwrap())]);
     }
 }

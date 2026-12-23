@@ -338,6 +338,8 @@ pub fn run(mut core: Core, rx: Receiver<Inbox>, _tx: Sender<Inbox>, window_slot:
         }
         core.shared.hook_running.store(false, Ordering::SeqCst);
         core.stop_all();
+        core.take_remap_uses();
+        core.shared.flush_log(crate::win::system::local_now(), true);
         let _ = KillTimer(window, TIMER_TICK);
         tray.remove();
         window_slot.store(0, Ordering::SeqCst);

@@ -7,6 +7,7 @@ use crate::backend::{Rect, WinInfo};
 use crate::model::{AppInfo, Toggle, WindowOp};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -17,23 +18,29 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-static EXE_CACHE: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+type ExeCache = HashMap<u32, (Instant, String)>;
+static EXE_CACHE: Mutex<Option<ExeCache>> = Mutex::new(None);
+/// Windows gives the number of an ended process to a new one, so what is
+/// known about it is soon looked up again.
+const EXE_CACHE_FOR: Duration = Duration::from_secs(5);
 
-/// The program file name of a process ("notepad.exe"), cached per process id.
+/// The program file name of a process ("notepad.exe"), remembered for a moment.
 pub fn exe_of_pid(pid: u32) -> String {
-    if let Ok(mut c) = EXE_CACHE.lock() {
-        let cache = c.get_or_insert_with(HashMap::new);
-        if let Some(e) = cache.get(&pid) {
+    let Ok(mut c) = EXE_CACHE.lock() else {
+        return query_exe(pid);
+    };
+    let cache = c.get_or_insert_with(HashMap::new);
+    if let Some((at, e)) = cache.get(&pid) {
+        if at.elapsed() < EXE_CACHE_FOR {
             return e.clone();
         }
-        let name = query_exe(pid);
-        if cache.len() > 2000 {
-            cache.clear();
-        }
-        cache.insert(pid, name.clone());
-        return name;
     }
-    query_exe(pid)
+    let name = query_exe(pid);
+    cache.retain(|_, (at, _)| at.elapsed() < EXE_CACHE_FOR);
+    if !name.is_empty() {
+        cache.insert(pid, (Instant::now(), name.clone()));
+    }
+    name
 }
 
 fn query_exe(pid: u32) -> String {
@@ -246,6 +253,10 @@ pub fn window_op(id: isize, op: &WindowOp) -> Result<(), String> {
                 SetWindowPos(w, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).map_err(|e| e.to_string())?;
             }
             WindowOp::Move { x, y, width, height } => {
+                // A maximised or minimised window has no place of its own to change.
+                if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
+                    let _ = ShowWindow(w, SW_RESTORE);
+                }
                 let (l, t, r, b) = frame_margins(w);
                 SetWindowPos(
                     w,

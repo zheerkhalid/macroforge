@@ -3,6 +3,25 @@
 All notable changes to MacroForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - 2026-12-23
+
+### Fixed
+
+- **Pasting a snippet keeps what was on the clipboard**: pictures, copied files and formatted text, not only plain text. The pasted text stays out of the clipboard history (Win+V), and something you copy meanwhile is not overwritten.
+- **A macro switched on later no longer starts at once** for programs already running, drives already connected or the current clipboard. The same goes for switching triggers or MacroForge back on.
+- **A damaged or locked data file is never written over.** It is kept under another name, the backup of the previous save is used, and MacroForge says so.
+- Stopping a macro ends the command it is waiting for, with everything that command started, and is logged as Stopped, not Failed. A program a command leaves in the background no longer holds up the macro.
+- The stop key works in the middle of a long typed text. If the stop key in Settings is not valid, Ctrl+Alt+Esc stops macros.
+- "Copy the selection" gives an empty text when nothing is selected, not what was copied earlier.
+- Snippets that paste or place the cursor wait for Shift to be let go of, so that Ctrl+V does not become Ctrl+Shift+V.
+- "Page Down", "Volume Up" and the like can be written with a space in a list of keys.
+- Variables such as `{timeout}` or `{timestamp}` are no longer taken for dates.
+- Recorder: two clicks on the same place seconds apart are not a double click; drags, stray releases and mouse buttons left down are handled when mouse moves are not recorded.
+- "Move and resize" works on a maximised or minimised window. Per-app settings no longer mix up programs after a restart of the app.
+- "Hold or release a key": key names can be typed. A While loop's colour and pattern are checked like those of If.
+- Remaps are shown as on with every profile, as they are. The confirmation of an imported script shows how many lines it has. An `&` in the label of a fill-in field is shown.
+- Quitting from the tray writes the last remap uses to the log file.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

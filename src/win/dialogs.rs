@@ -250,7 +250,7 @@ pub fn ask(title: &str, fields: &[FieldSpec]) -> Option<Vec<String>> {
     let mut controls: Vec<HWND> = Vec::new();
     let mut y = 16;
     for f in fields {
-        form.child(w!("STATIC"), &f.name, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 0, 16, y, width - 40, 20);
+        form.child(w!("STATIC"), &f.name, WINDOW_STYLE(0x80 /* SS_NOPREFIX: "&" is shown */), WINDOW_EX_STYLE(0), 0, 16, y, width - 40, 20);
         let c = if f.options.is_empty() {
             let e = form.child(
                 w!("EDIT"),

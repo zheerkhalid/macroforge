@@ -235,7 +235,8 @@ pub fn hook_config(d: &Data) -> HookConfig {
         bindings,
         snippets: lib.active_snippets().map(crate::expand::Entry::from_snippet).collect(),
         remaps: lib.active_remaps().cloned().collect(),
-        panic: parse_chord(&s.panic_key).ok(),
+        // Never without a stop key, also while the setting is being typed.
+        panic: parse_chord(&s.panic_key).or_else(|_| parse_chord("Ctrl+Alt+Escape")).ok(),
         pause_stops: s.pause_stops,
         toggle: if s.toggle_hotkey.trim().is_empty() {
             None
@@ -555,7 +556,8 @@ impl Core {
                     let d = lock(&self.shared.data);
                     d.library
                         .macro_by_id(id)
-                        .and_then(|m| m.hotkeys().next().map(|h| h.describe()))
+                        .map(|m| m.hotkeys().map(|h| h.describe()).collect::<Vec<_>>().join(" or "))
+                        .filter(|t| !t.is_empty())
                         .unwrap_or_else(|| "Hotkey".into())
                 };
                 self.start_run(id, trigger, vec![]);

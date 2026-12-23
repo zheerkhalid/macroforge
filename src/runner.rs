@@ -156,7 +156,9 @@ pub fn check_step(step: &Step) -> Option<String> {
         Step::RunCommand { command, .. } if command.trim().is_empty() => {
             Some("Type the command to run.".into())
         }
-        Step::WaitPixel { color, .. } | Step::If { cond: Condition::PixelIs { color, .. }, .. }
+        Step::WaitPixel { color, .. }
+        | Step::If { cond: Condition::PixelIs { color, .. }, .. }
+        | Step::While { cond: Condition::PixelIs { color, .. }, .. }
             if parse_color(color).is_none() =>
         {
             Some("Write the colour as #RRGGBB.".into())
@@ -171,6 +173,14 @@ pub fn check_step(step: &Step) -> Option<String> {
             ..
         }
         | Step::If {
+            cond: Condition::Variable { compare: Compare::Matches, value, .. },
+            ..
+        }
+        | Step::While {
+            cond: Condition::Clipboard { compare: Compare::Matches, value },
+            ..
+        }
+        | Step::While {
             cond: Condition::Variable { compare: Compare::Matches, value, .. },
             ..
         } => regex_ok(value),

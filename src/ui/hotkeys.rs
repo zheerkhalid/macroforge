@@ -112,7 +112,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             what: format!("Acts as {}", r.describe_to()),
             kind: "Remap".into(),
             scope: r.scope.describe(),
-            on: s.enabled && s.remaps_on && r.enabled && lib.folder_active(""),
+            on: s.enabled && s.remaps_on && r.enabled,
             macro_id: None,
         });
     }

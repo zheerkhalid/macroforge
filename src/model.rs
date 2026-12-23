@@ -422,7 +422,7 @@ impl Compare {
         let num = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok();
         match self {
             Compare::Equals => match (num(a), num(b)) {
-                (Some(x), Some(y)) => (x - y).abs() < 1e-9,
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => (x - y).abs() < 1e-9,
                 _ => a.trim().eq_ignore_ascii_case(b.trim()) || a == b,
             },
             Compare::NotEquals => !Compare::Equals.test(a, b),
@@ -1086,10 +1086,14 @@ impl Macro {
             .map(|s| match s {
                 Step::RunCommand { command, .. } => format!("Run: {command}"),
                 Step::Open { target, args } => format!("Open: {target} {args}").trim().to_string(),
-                Step::Script { code } => format!(
-                    "Script: {}",
-                    code.lines().next().unwrap_or("").chars().take(80).collect::<String>()
-                ),
+                Step::Script { code } => {
+                    let lines: Vec<&str> = code.lines().filter(|l| !l.trim().is_empty()).collect();
+                    let first: String = lines.first().unwrap_or(&"").chars().take(80).collect();
+                    match lines.len() {
+                        0 | 1 => format!("Script: {first}"),
+                        n => format!("Script ({n} lines): {first}"),
+                    }
+                }
                 other => other.summary(),
             })
             .collect()
@@ -1304,7 +1308,7 @@ impl Profile {
     pub fn includes(&self, folder: &str) -> bool {
         match &self.folders {
             None => true,
-            Some(list) => list.iter().any(|f| f.eq_ignore_ascii_case(folder.trim())),
+            Some(list) => list.iter().any(|f| f.trim().eq_ignore_ascii_case(folder.trim())),
         }
     }
 }
@@ -1454,8 +1458,8 @@ impl Library {
         let mut v: Vec<String> = self
             .macros
             .iter()
-            .map(|m| m.folder.clone())
-            .chain(self.snippets.iter().map(|s| s.folder.clone()))
+            .map(|m| m.folder.trim().to_string())
+            .chain(self.snippets.iter().map(|s| s.folder.trim().to_string()))
             .collect();
         v.push(String::new());
         v.sort_by_key(|f| f.to_lowercase());

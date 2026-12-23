@@ -463,12 +463,19 @@ pub fn editor(ui: &mut Ui, step: &mut Step, cx: &EditCtx) -> (bool, Request) {
         }
         Step::Key { key, dir } => {
             ui.horizontal(|ui| {
-                let mut name = key_name(*key);
-                if ui.add(egui::TextEdit::singleline(&mut name).id_salt(("k", &id)).desired_width(140.0)).changed() {
+                // What is typed stays as it is while it is not a key yet ("En" of "Enter").
+                let typing = egui::Id::new(("key-typing", &id));
+                let held: Option<String> = ui.data(|d| d.get_temp(typing));
+                let mut name = held.clone().unwrap_or_else(|| key_name(*key));
+                let r = ui.add(egui::TextEdit::singleline(&mut name).id_salt(("k", &id)).desired_width(140.0));
+                if r.changed() {
                     if let Some(k) = parse_key(&name) {
+                        changed |= *key != k;
                         *key = k;
-                        changed = true;
                     }
+                    ui.data_mut(|d| d.insert_temp(typing, name.clone()));
+                } else if held.is_some() && !r.has_focus() {
+                    ui.data_mut(|d| d.remove::<String>(typing));
                 }
                 if widgets::small_button(ui, &Icon::KEYBOARD.with("Press the key")).clicked() {
                     request = Request::Capture(CaptureTarget::StepKey { macro_id: cx.macro_id, index: cx.index });

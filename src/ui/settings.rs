@@ -110,7 +110,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let lib = &mut app.data.library;
         widgets::card(ui, |ui| {
             widgets::section_icon(ui, Icon::FOLDER, "Profiles");
-            widgets::hint(ui, "A profile switches folders of macros, snippets and remaps on together, e.g. Work or Gaming. Choose the active one at the top of the window or in the tray menu.");
+            widgets::hint(ui, "A profile switches folders of macros and snippets on together (remaps are always on), e.g. Work or Gaming. Choose the active one at the top of the window or in the tray menu.");
             let mut remove = None;
             for (i, prof) in lib.profiles.iter_mut().enumerate() {
                 ui.add_space(4.0);
