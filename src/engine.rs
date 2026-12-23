@@ -889,9 +889,20 @@ impl Engine {
         self.control.clone()
     }
 
-    /// Blocks until something asks for the window (tray, second start, hotkey).
+    /// Waits until something asks for the window (tray, second start, hotkey).
+    ///
+    /// The thread that showed the window must keep handling its messages: the
+    /// closed window is only destroyed when its last message is handled, and
+    /// until then it stays on screen as "Not responding".
     pub fn wait_request(&self) -> UiRequest {
-        self.requests.recv().unwrap_or(UiRequest::Quit)
+        loop {
+            crate::win::pump_messages(200);
+            match self.requests.try_recv() {
+                Ok(r) => return r,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return UiRequest::Quit,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     pub fn stop(mut self) {

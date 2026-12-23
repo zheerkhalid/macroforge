@@ -59,7 +59,8 @@ impl Binding {
         ))
     }
 
-    fn is_lone_modifier(&self) -> bool {
+    /// `RCtrl` on its own, not as part of a combination.
+    pub fn is_lone_modifier(&self) -> bool {
         self.chords.len() == 1
             && self.chords[0].mods == 0
             && self.chords[0].prefix.is_none()
@@ -134,6 +135,15 @@ struct ModTap {
     start: u64,
 }
 
+/// A lone modifier with a press-and-hold hotkey. The key itself still reaches
+/// the app, so that it keeps working as a modifier.
+struct ModHold {
+    start: u64,
+    ms: u64,
+    ids: Vec<u64>,
+    mask: bool,
+}
+
 /// Whether a key in a binding matches the key of an event. A generic
 /// modifier (Ctrl) matches either side (LCtrl / RCtrl).
 pub fn key_matches(bound: Key, actual: Key) -> bool {
@@ -166,6 +176,7 @@ pub struct Matcher {
     seq: Option<Sequence>,
     prefix: Option<Prefix>,
     mod_tap: Option<ModTap>,
+    mod_hold: Option<ModHold>,
     last_tap: HashMap<(u64, Key), u64>,
 }
 
@@ -182,6 +193,7 @@ impl Matcher {
         self.bindings = bindings;
         self.seq = None;
         self.hold = None;
+        self.mod_hold = None;
         self.last_tap.clear();
     }
 
@@ -204,7 +216,12 @@ impl Matcher {
     /// Forgets keys that are no longer down (for example after the PC was
     /// locked with keys held, when the hook never saw them go up).
     pub fn retain_down(&mut self, still_down: impl Fn(Key) -> bool) {
+        let before = self.down.len();
         self.down.retain(|k| still_down(*k));
+        if self.down.len() != before {
+            self.mod_tap = None;
+            self.mod_hold = None;
+        }
         let down = self.down.clone();
         self.swallowed.retain(|k| down.contains(k));
         if let Some(p) = &self.prefix {
@@ -219,6 +236,22 @@ impl Matcher {
         }
     }
 
+    /// A key went up while MacroForge was not looking for hotkeys (paused,
+    /// recording, or the press was handled elsewhere).
+    pub fn released(&mut self, key: Key) {
+        if self.down.contains(&key) {
+            self.retain_down(|k| k != key);
+        }
+    }
+
+    /// Whether the press of this key was kept from the apps, so that Windows
+    /// itself does not know it is held.
+    pub fn holds_back(&self, key: Key) -> bool {
+        self.swallowed.contains(&key)
+            || self.hold.as_ref().is_some_and(|h| h.key == key)
+            || self.prefix.as_ref().is_some_and(|p| p.key == key)
+    }
+
     /// Drops everything in progress (panic key, MacroForge switched off).
     pub fn reset(&mut self) {
         self.swallowed.clear();
@@ -226,6 +259,7 @@ impl Matcher {
         self.seq = None;
         self.prefix = None;
         self.mod_tap = None;
+        self.mod_hold = None;
         self.last_tap.clear();
     }
 
@@ -259,15 +293,18 @@ impl Matcher {
             return self.on_up(key, t, app);
         }
         if repeat {
-            let held_back = self.swallowed.contains(&key)
-                || self.hold.as_ref().is_some_and(|h| h.key == key)
-                || self.prefix.as_ref().is_some_and(|p| p.key == key);
-            return if held_back {
+            return if self.holds_back(key) {
                 Decision::swallow()
             } else {
                 Decision::pass()
             };
         }
+
+        // Another key between two taps: not a double tap. (Modifiers may be
+        // pressed again for the second tap of "Ctrl+C".)
+        self.last_tap
+            .retain(|(_, k), _| *k == key || (key.modifier() != 0 && k.modifier() == 0));
+        self.mod_hold = None;
 
         // Any other key while a prefix key is held means the prefix was used
         // as a modifier, so it is not replayed as a tap of its own.
@@ -337,7 +374,11 @@ impl Matcher {
                 });
                 return Decision::swallow();
             }
-            // Not the next step: the sequence is abandoned and the key is handled normally.
+            // A modifier may belong to the next step ("Ctrl+K, Shift+S"): keep waiting.
+            // Any other key abandons the sequence and is handled normally.
+            if key.modifier() != 0 {
+                self.seq = Some(seq);
+            }
         }
 
         let matching: Vec<usize> = (0..self.bindings.len())
@@ -361,6 +402,23 @@ impl Matcher {
                     && b.scope.allows(app)
             })
             .collect();
+        if self.down.len() == 1 {
+            let holds: Vec<(u64, u64)> = lone
+                .iter()
+                .filter_map(|&i| match self.bindings[i].press {
+                    PressKind::Hold { ms } => Some((self.bindings[i].id, ms as u64)),
+                    _ => None,
+                })
+                .collect();
+            if let Some(ms) = holds.iter().map(|h| h.1).min() {
+                self.mod_hold = Some(ModHold {
+                    start: t,
+                    ms,
+                    ids: holds.into_iter().map(|h| h.0).collect(),
+                    mask: key.modifier() & (MOD_WIN | MOD_ALT) != 0,
+                });
+            }
+        }
         for &i in &lone {
             let b = &self.bindings[i];
             if b.press == PressKind::DoubleTap {
@@ -506,6 +564,7 @@ impl Matcher {
 
     fn on_up(&mut self, key: Key, t: u64, app: &AppInfo) -> Decision {
         let mut d = Decision::default();
+        self.mod_hold = None;
         // A lone modifier tapped on its own.
         if let Some(tap) = self.mod_tap.take() {
             if tap.key == key && t.saturating_sub(tap.start) <= MOD_TAP_MS {
@@ -567,6 +626,13 @@ impl Matcher {
                 d.mask = h.mask;
             }
         }
+        if self.mod_hold.as_ref().is_some_and(|h| t.saturating_sub(h.start) >= h.ms) {
+            let h = self.mod_hold.take().expect("hold");
+            d.fire.extend(h.ids);
+            d.mask |= h.mask;
+            // Held, so its release is not a tap.
+            self.mod_tap = None;
+        }
         if let Some(s) = &self.seq {
             if t > s.deadline {
                 self.seq = None;
@@ -577,7 +643,7 @@ impl Matcher {
 
     /// Whether `poll` has anything to wait for.
     pub fn pending(&self) -> bool {
-        self.hold.as_ref().is_some_and(|h| !h.fired) || self.seq.is_some()
+        self.hold.as_ref().is_some_and(|h| !h.fired) || self.mod_hold.is_some() || self.seq.is_some()
     }
 }
 
@@ -880,5 +946,80 @@ mod tests {
         let h = Hotkey::new("Ctrl+Shift+F1");
         assert!(Binding::parse(1, &h, &Scope::default()).is_some());
         assert!(Binding::parse(1, &Hotkey::new("Ctrl+Nope"), &Scope::default()).is_none());
+    }
+
+    #[test]
+    fn a_modifier_for_the_second_step_keeps_the_sequence() {
+        let mut r = Run::new(vec![bind(1, "Ctrl+K, Shift+S", PressKind::Press)]);
+        r.down(CTRL);
+        r.tap(k('K'));
+        r.up(CTRL);
+        r.down(SHIFT);
+        r.down(k('S'));
+        assert_eq!(r.fired, vec![1]);
+    }
+
+    #[test]
+    fn another_key_between_two_taps_is_not_a_double_tap() {
+        let mut r = Run::new(vec![bind(1, "F8", PressKind::DoubleTap), bind(2, "Ctrl", PressKind::DoubleTap)]);
+        r.tap(Key::Vk(0x77));
+        r.tap(k('A'));
+        r.tap(Key::Vk(0x77));
+        assert!(r.fired.is_empty());
+        r.tap(Key::Vk(0x77));
+        assert_eq!(r.fired, vec![1]);
+        // Ctrl+C, Ctrl+V quickly is not "Ctrl twice".
+        r.fired.clear();
+        for c in ['C', 'V'] {
+            r.down(CTRL);
+            r.tap(k(c));
+            r.up(CTRL);
+        }
+        assert!(r.fired.is_empty());
+        r.wait(1000);
+        r.tap(CTRL);
+        r.tap(CTRL);
+        assert_eq!(r.fired, vec![2]);
+        // The chord may be typed twice with its modifier released in between.
+        let mut r = Run::new(vec![bind(3, "Ctrl+J", PressKind::DoubleTap)]);
+        for _ in 0..2 {
+            r.down(CTRL);
+            r.tap(k('J'));
+            r.up(CTRL);
+        }
+        assert_eq!(r.fired, vec![3]);
+    }
+
+    #[test]
+    fn a_lone_modifier_can_be_pressed_and_held() {
+        let mut r = Run::new(vec![bind(1, "RCtrl", PressKind::Hold { ms: 500 }), bind(2, "RCtrl", PressKind::Press)]);
+        r.down(RCTRL);
+        assert!(r.m.pending());
+        r.wait(300);
+        assert!(r.fired.is_empty());
+        r.wait(300);
+        r.wait(300);
+        r.up(RCTRL);
+        assert_eq!(r.fired, vec![1], "once, and the release is not a tap");
+        r.fired.clear();
+        r.tap(RCTRL);
+        assert_eq!(r.fired, vec![2]);
+        // Used as a modifier: neither.
+        r.fired.clear();
+        r.down(RCTRL);
+        r.tap(k('A'));
+        r.wait(900);
+        r.up(RCTRL);
+        assert!(r.fired.is_empty());
+    }
+
+    #[test]
+    fn a_release_seen_elsewhere_is_not_remembered() {
+        let mut r = Run::new(vec![bind(1, "K", PressKind::Press)]);
+        r.down(CTRL);
+        r.m.released(CTRL);
+        assert_eq!(r.m.mods(), 0);
+        r.tap(k('K'));
+        assert_eq!(r.fired, vec![1]);
     }
 }

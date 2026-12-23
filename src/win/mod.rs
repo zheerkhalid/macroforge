@@ -155,6 +155,27 @@ pub fn single_instance(name: &str) -> Option<InstanceGuard> {
     }
 }
 
+/// Waits up to `ms` for window messages of this thread and handles them.
+pub fn pump_messages(ms: u32) {
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG, MWMO_INPUTAVAILABLE,
+        PM_REMOVE, QS_ALLINPUT,
+    };
+    // SAFETY: handles only messages of the calling thread.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut msg = MSG::default();
+        // A bound, so that a flood of messages cannot hold the caller here.
+        for _ in 0..1000 {
+            if !PeekMessageW(&mut msg, ::windows::Win32::Foundation::HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

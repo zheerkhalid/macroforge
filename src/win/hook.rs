@@ -25,6 +25,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, ToUnicodeEx};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -150,13 +151,54 @@ impl State {
         }
     }
 
+    /// Caps Lock and Num Lock change once per press that reaches Windows.
+    fn flip_lock(&mut self, vk: u32) {
+        if vk == 0x14 || vk == 0x90 {
+            self.keystate[vk as usize] ^= 0x01;
+        }
+    }
+
+    /// The up of this key is kept from the apps, as its down was.
+    fn swallow(&mut self, key: Key) {
+        if !key.is_wheel() && !self.swallow_up.contains(&key) {
+            self.swallow_up.push(key);
+        }
+    }
+
+    /// Lets go of everything held through remaps and forgets what is held.
+    fn let_go(&mut self, act: &mut Act) {
+        for k in self.remapper.held_targets() {
+            act.sends.push((Event::up(k), MAGIC_SEND));
+            // Our own events are not seen by the hook: note the release here.
+            if let Some(vk) = k.vk() {
+                self.set_keystate(vk as u32, false);
+            }
+            self.matcher.released(k);
+        }
+        self.remapper.reset();
+        self.matcher.reset();
+        self.expander.reset();
+    }
+
+    /// Windows showed another desktop (lock screen, administrator prompt):
+    /// keys let go of there were never seen here.
+    fn forget_held(&mut self, act: &mut Act) {
+        self.let_go(act);
+        self.matcher.retain_down(|_| false);
+        self.swallow_up.clear();
+        self.pending_high = None;
+        for k in self.keystate.iter_mut() {
+            *k &= 0x01;
+        }
+    }
+
     fn set_keystate(&mut self, vk: u32, down: bool) {
         let vk = (vk & 0xFF) as usize;
         if down {
-            self.keystate[vk] |= 0x80;
-            if vk == 0x14 || vk == 0x90 {
-                self.keystate[vk] ^= 0x01;
+            if self.keystate[vk] & 0x80 == 0 {
+                self.flip_lock(vk as u32);
             }
+            self.keystate[vk] |= 0x80;
         } else {
             self.keystate[vk] &= !0x80;
         }
@@ -239,12 +281,7 @@ impl State {
     fn panic(&mut self, act: &mut Act) {
         act.stop = Some(self.on_panic.clone());
         act.msgs.push(HookMsg::Panic);
-        for k in self.remapper.held_targets() {
-            act.sends.push((Event::up(k), MAGIC_SEND));
-        }
-        self.remapper.reset();
-        self.matcher.reset();
-        self.expander.reset();
+        self.let_go(act);
         self.capture = None;
         if let Some(ev) = self.finish_recording(false) {
             act.msgs.push(HookMsg::Recorded(ev));
@@ -331,15 +368,13 @@ impl State {
             if key == Key::Vk(0x1B) && self.mods() & !key.modifier() == 0 {
                 self.capture = None;
                 act.msgs.push(HookMsg::Captured(String::new()));
-                self.swallow_up.push(key);
+                self.swallow(key);
                 return true;
             }
             if kind == CaptureKind::Key {
                 self.capture = None;
                 act.msgs.push(HookMsg::Captured(key_name(key)));
-                if !key.is_wheel() {
-                    self.swallow_up.push(key);
-                }
+                self.swallow(key);
                 return true;
             }
             if key.modifier() != 0 {
@@ -355,9 +390,7 @@ impl State {
             let chord = self.chord_now(key);
             self.capture = None;
             act.msgs.push(HookMsg::Captured(format_chord(&chord)));
-            if !key.is_wheel() {
-                self.swallow_up.push(key);
-            }
+            self.swallow(key);
             // Releasing Win or Alt after a swallowed key must not open menus.
             act.mask |= chord.mods & (MOD_WIN | MOD_ALT) != 0;
         } else {
@@ -395,6 +428,9 @@ impl State {
         let mut act = Act::default();
         let injected = flags & LLKHF_INJECTED.0 != 0;
         if injected && extra == MAGIC_SEND {
+            if down {
+                self.flip_lock(vk);
+            }
             return act;
         }
         let from_remap = injected && extra == MAGIC_REMAP;
@@ -415,12 +451,17 @@ impl State {
         // are updated after the remap decision below.
         let physical_remapped = !from_remap && self.cfg.enabled && self.cfg.remaps_on && !self.remapper.is_empty();
 
+        // Auto-repeat of a key whose press was already acted on.
+        if down && self.swallow_up.contains(&key) {
+            act.suppress = true;
+            return act;
+        }
         // The stop key works always, even with MacroForge paused.
         if down && !was_down && !from_remap {
             let pause = self.cfg.pause_stops && vk == 0x13 && self.mods() == 0;
             if pause || self.is_chord(&self.cfg.panic, key) {
                 self.panic(&mut act);
-                self.swallow_up.push(key);
+                self.swallow(key);
                 act.suppress = true;
                 act.mask = self.mods() & (MOD_WIN | MOD_ALT) != 0;
                 return act;
@@ -430,6 +471,7 @@ impl State {
             if let Some(i) = self.swallow_up.iter().position(|k| *k == key) {
                 self.swallow_up.remove(i);
                 self.set_keystate(vk, false);
+                self.matcher.released(key);
                 act.suppress = true;
                 return act;
             }
@@ -449,17 +491,26 @@ impl State {
         if self.capture.is_some() {
             self.set_keystate(vk, down);
             self.on_capture(key, down, &mut act);
+            if down && !was_down && act.suppress {
+                self.flip_lock(vk);
+            }
+            if !down {
+                self.matcher.released(key);
+            }
             return act;
         }
         if down && !was_down && self.is_chord(&self.cfg.toggle, key) {
             act.msgs.push(HookMsg::Toggle);
-            self.swallow_up.push(key);
+            self.swallow(key);
             act.suppress = true;
             act.mask = self.mods() & (MOD_WIN | MOD_ALT) != 0;
             return act;
         }
         if !self.cfg.enabled {
             self.set_keystate(vk, down);
+            if !down {
+                self.matcher.released(key);
+            }
             return act;
         }
         if physical_remapped {
@@ -474,6 +525,9 @@ impl State {
         self.set_keystate(vk, down);
         if self.recording.is_some() {
             self.record(RecEvent::Key { key, down });
+            if !down {
+                self.matcher.released(key);
+            }
             return act;
         }
         if self.cfg.hotkeys_on || self.cfg.snippets_on {
@@ -481,11 +535,17 @@ impl State {
             let suppressed = d.suppress;
             self.apply(d, &mut act);
             if suppressed {
+                if down && !was_down {
+                    // Held back: Caps Lock did not change (a replayed tap will).
+                    self.flip_lock(vk);
+                }
                 return act;
             }
         }
         if down {
             self.feed_expander(vk, scan, &mut act);
+        } else {
+            self.matcher.released(key);
         }
         act
     }
@@ -520,11 +580,15 @@ impl State {
         }
         if self.capture.is_some() {
             self.on_capture(key, down, &mut act);
+            if !down {
+                self.matcher.released(key);
+            }
             return act;
         }
         if !down {
             if let Some(i) = self.swallow_up.iter().position(|k| *k == key) {
                 self.swallow_up.remove(i);
+                self.matcher.released(key);
                 act.suppress = true;
                 return act;
             }
@@ -540,6 +604,9 @@ impl State {
             }
         }
         if !self.cfg.enabled {
+            if !down {
+                self.matcher.released(key);
+            }
             return act;
         }
         if self.cfg.remaps_on && !injected && self.remapper.uses_mouse() {
@@ -559,6 +626,9 @@ impl State {
                 self.record(RecEvent::Wheel { key, x, y });
             } else {
                 self.record(RecEvent::Button { key, down, x, y });
+                if !down {
+                    self.matcher.released(key);
+                }
             }
             return act;
         }
@@ -575,7 +645,8 @@ impl State {
     fn wants_mouse(&self) -> bool {
         let b = self.cfg.enabled
             && self.cfg.hotkeys_on
-            && self.cfg.bindings.iter().any(|b| b.chords.iter().any(|c| c.key.is_mouse() || c.prefix.is_some_and(|p| p.is_mouse())));
+            // A lone modifier needs to know about "Ctrl+click", too.
+            && self.cfg.bindings.iter().any(|b| b.is_lone_modifier() || b.chords.iter().any(|c| c.key.is_mouse() || c.prefix.is_some_and(|p| p.is_mouse())));
         b || self.recording.is_some()
             || self.capture.is_some()
             || (self.cfg.enabled && self.cfg.remaps_on && self.remapper.uses_mouse())
@@ -652,6 +723,27 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+thread_local! {
+    /// The last window event, for the message loop of the hook thread.
+    static SIGNAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Windows asks the hook installed last first. Remote desktop programs and
+/// games install one of their own when their window comes to the front and
+/// keep the Windows key for themselves, so a remapped Copilot key
+/// (Win+Shift+F23) would arrive without its Win. The hook is put back in
+/// front shortly after each window change. A desktop switch wins over it.
+unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    SIGNAL.with(|s| {
+        if s.get() != EVENT_SYSTEM_DESKTOPSWITCH {
+            s.set(event);
+        }
+    });
+    // Out-of-context events are delivered inside GetMessage, which goes on
+    // waiting: wake the loop.
+    let _ = PostThreadMessageW(GetCurrentThreadId(), WM_HOOK_CMD, WPARAM(0), LPARAM(0));
 }
 
 unsafe fn install(kind: WINDOWS_HOOK_ID) -> Option<HHOOK> {
@@ -795,6 +887,11 @@ fn run(
         STATE.with(|s| *s.borrow_mut() = Some(st));
         let _ = ready.send(GetCurrentThreadId());
         let watchdog_timer = SetTimer(HWND::default(), 0, 5000, None);
+        // Another window came to the front, or another desktop was shown.
+        let watch = |event: u32| SetWinEventHook(event, event, None, Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let watches = [watch(EVENT_SYSTEM_FOREGROUND), watch(EVENT_SYSTEM_DESKTOPSWITCH)];
+        let mut first_timer = 0usize;
+        let mut first_left = 0u8;
         let mut poll_timer = 0usize;
         let mut running = true;
         while running && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -808,11 +905,8 @@ fn run(
                         match c {
                             HookCmd::Config(cfg) => {
                                 apply_config(st, *cfg);
-                                // Keys may have been released while things were off.
-                                st.matcher.retain_down(|k| match k {
-                                    Key::Vk(v) => input::is_down(v),
-                                    _ => false,
-                                });
+                                // Without the mouse hook, a button's release is not seen.
+                                st.matcher.retain_down(|k| !k.is_mouse());
                             }
                             HookCmd::StartRecording { moves } => {
                                 st.recording = Some(Recording {
@@ -832,13 +926,7 @@ fn run(
                             HookCmd::CancelCapture => st.capture = None,
                             HookCmd::Reset => {
                                 let mut act = Act::default();
-                                for k in st.remapper.held_targets() {
-                                    act.sends.push((Event::up(k), MAGIC_SEND));
-                                }
-                                st.remapper.reset();
-                                st.matcher.reset();
-                                st.matcher.retain_down(|_| false);
-                                st.expander.reset();
+                                st.forget_held(&mut act);
                                 acts.push((act, st.out.clone(), st.wake.clone()));
                             }
                             HookCmd::Quit => running = false,
@@ -849,15 +937,22 @@ fn run(
                 for (a, o, w) in acts {
                     finish(a, &o, &w);
                 }
-                continue;
-            }
-            if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
+            } else if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
                 let id = msg.wParam.0;
                 let mut done = None;
                 STATE.with(|s| {
                     let mut s = s.borrow_mut();
                     let Some(st) = s.as_mut() else { return };
-                    if id == poll_timer {
+                    if id == first_timer && id != 0 {
+                        // Put the hook first in line again (see `win_event`).
+                        // The new one goes in before the old one leaves: no gap.
+                        if let Some(new) = install(WH_KEYBOARD_LL) {
+                            if let Some(old) = st.kb_hook.replace(new) {
+                                let _ = UnhookWindowsHookEx(old);
+                            }
+                        }
+                        first_left = first_left.saturating_sub(1);
+                    } else if id == poll_timer {
                         let d = st.matcher.poll(now());
                         let mut act = Act::default();
                         st.apply(d, &mut act);
@@ -888,6 +983,32 @@ fn run(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            match SIGNAL.with(|s| s.replace(0)) {
+                EVENT_SYSTEM_FOREGROUND => {
+                    if first_timer != 0 {
+                        let _ = KillTimer(HWND::default(), first_timer);
+                    }
+                    first_timer = SetTimer(HWND::default(), 0, 300, None);
+                    first_left = 3;
+                }
+                EVENT_SYSTEM_DESKTOPSWITCH => {
+                    let mut act = Act::default();
+                    let done = STATE.with(|s| {
+                        s.borrow_mut().as_mut().map(|st| {
+                            st.forget_held(&mut act);
+                            (st.out.clone(), st.wake.clone())
+                        })
+                    });
+                    if let Some((o, w)) = done {
+                        finish(act, &o, &w);
+                    }
+                }
+                _ => {}
+            }
+            if first_timer != 0 && first_left == 0 {
+                let _ = KillTimer(HWND::default(), first_timer);
+                first_timer = 0;
+            }
             // A fast timer only while a hold or a sequence is pending.
             let pending = STATE.with(|s| s.borrow().as_ref().map(|st| st.matcher.pending()).unwrap_or(false));
             if pending && poll_timer == 0 {
@@ -907,10 +1028,16 @@ fn run(
                 }
             }
         });
-        if poll_timer != 0 {
-            let _ = KillTimer(HWND::default(), poll_timer);
+        for w in watches {
+            if !w.is_invalid() {
+                let _ = UnhookWinEvent(w);
+            }
         }
-        let _ = KillTimer(HWND::default(), watchdog_timer);
+        for t in [poll_timer, first_timer, watchdog_timer] {
+            if t != 0 {
+                let _ = KillTimer(HWND::default(), t);
+            }
+        }
     }
 }
 
@@ -1133,5 +1260,122 @@ mod tests {
         let mut got = Vec::new();
         st.uses.drain(|id| got.push(id));
         assert_eq!(got, vec![31, 31, 31]);
+    }
+
+    fn chord(t: &str) -> Option<Chord> {
+        crate::keys::parse_chord(t).ok()
+    }
+
+    #[test]
+    fn holding_the_stop_or_the_on_off_shortcut_acts_once() {
+        let cfg = HookConfig {
+            enabled: true,
+            hotkeys_on: true,
+            panic: chord("Ctrl+Alt+Escape"),
+            toggle: chord("Ctrl+F9"),
+            pause_stops: true,
+            ..Default::default()
+        };
+        let (mut st, _rx, _) = state(cfg);
+        st.on_key(0xA2, 0x1D, 0, 0, true);
+        let mut toggles = 0;
+        for _ in 0..5 {
+            let act = st.on_key(0x78, 0x43, 0, 0, true);
+            assert!(act.suppress);
+            toggles += act.msgs.iter().filter(|m| **m == HookMsg::Toggle).count();
+        }
+        assert_eq!(toggles, 1);
+        assert!(st.on_key(0x78, 0x43, 0, 0, false).suppress);
+        st.on_key(0xA2, 0x1D, 0, 0, false);
+        // Nothing stays behind that would eat the next F9.
+        assert!(!st.on_key(0x78, 0x43, 0, 0, true).suppress);
+        assert!(!st.on_key(0x78, 0x43, 0, 0, false).suppress);
+        let stops = (0..5).filter(|_| st.on_key(0x13, 0x45, 0, 0, true).stop.is_some()).count();
+        assert_eq!(stops, 1);
+    }
+
+    #[test]
+    fn keys_let_go_on_the_lock_screen_are_forgotten() {
+        let cfg = HookConfig {
+            enabled: true,
+            hotkeys_on: true,
+            bindings: vec![Binding::new(5, vec![chord("F6").unwrap()], crate::keys::PressKind::Press, false, Default::default())],
+            ..Default::default()
+        };
+        let (mut st, _rx, _) = state(cfg);
+        // Win+L: the lock screen gets the releases.
+        st.on_key(0x5B, 0x5B, 0, 0, true);
+        st.on_key(0x4C, 0x26, 0, 0, true);
+        assert_eq!(st.mods(), MOD_WIN);
+        st.forget_held(&mut Act::default());
+        assert_eq!(st.mods(), 0);
+        assert_eq!(st.on_key(0x75, 0x40, 0, 0, true).msgs, vec![HookMsg::Fire(5)]);
+    }
+
+    #[test]
+    fn the_stop_key_lets_go_of_a_remapped_modifier() {
+        let cfg = HookConfig {
+            enabled: true,
+            remaps_on: true,
+            hotkeys_on: true,
+            pause_stops: true,
+            remaps: vec![Remap {
+                id: 1,
+                from: Key::Vk(0x14).into(),
+                to: crate::model::RemapTo::Key(Key::Vk(0xA2)),
+                enabled: true,
+                scope: Default::default(),
+                note: String::new(),
+            }],
+            ..Default::default()
+        };
+        let (mut st, _rx, _) = state(cfg);
+        st.on_key(0x14, 0x3A, 0, 0, true);
+        // The target comes back through the hook.
+        st.on_key(0xA2, 0x1D, LLKHF_INJECTED.0, MAGIC_REMAP, true);
+        assert_eq!(st.mods(), MOD_CTRL);
+        let mut act = Act::default();
+        st.panic(&mut act);
+        assert!(act.sends.contains(&(Event::up(Key::Vk(0xA2)), MAGIC_SEND)));
+        assert_eq!(st.mods(), 0);
+        assert_eq!(st.matcher.mods(), 0);
+    }
+
+    #[test]
+    fn caps_lock_changes_once_per_press_that_reaches_windows() {
+        let cfg = HookConfig {
+            enabled: true,
+            hotkeys_on: true,
+            bindings: vec![Binding::new(
+                5,
+                crate::keys::parse_sequence("CapsLock & J").unwrap(),
+                crate::keys::PressKind::Press,
+                false,
+                Default::default(),
+            )],
+            ..Default::default()
+        };
+        let (mut st, _rx, _) = state(cfg);
+        // Used as a prefix: held back, no change.
+        st.on_key(0x14, 0x3A, 0, 0, true);
+        st.on_key(0x14, 0x3A, 0, 0, true);
+        st.on_key(0x4A, 0x24, 0, 0, true);
+        st.on_key(0x4A, 0x24, 0, 0, false);
+        st.on_key(0x14, 0x3A, 0, 0, false);
+        assert_eq!(st.keystate[0x14] & 1, 0);
+        // Tapped alone: replayed by us, and that press counts.
+        st.on_key(0x14, 0x3A, 0, 0, true);
+        let act = st.on_key(0x14, 0x3A, 0, 0, false);
+        assert_eq!(act.sends.len(), 2);
+        st.on_key(0x14, 0x3A, LLKHF_INJECTED.0, MAGIC_SEND, true);
+        st.on_key(0x14, 0x3A, LLKHF_INJECTED.0, MAGIC_SEND, false);
+        assert_eq!(st.keystate[0x14] & 1, 1);
+        // Without hotkeys: auto-repeat does not flicker it.
+        apply_config(&mut st, HookConfig { enabled: true, ..Default::default() });
+        for _ in 0..4 {
+            st.on_key(0x14, 0x3A, 0, 0, true);
+        }
+        st.on_key(0x14, 0x3A, 0, 0, false);
+        assert_eq!(st.keystate[0x14] & 1, 0);
     }
 }

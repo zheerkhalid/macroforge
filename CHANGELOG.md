@@ -3,6 +3,20 @@
 All notable changes to MacroForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-23
+
+### Fixed
+
+- **Closing the window no longer leaves it on screen as "Not responding".** With "keep running in the tray" on, the closed window was never really removed. Ending the frozen window from Task Manager also ended MacroForge, and with it every remap and hotkey.
+- **The Copilot key remap (and other Win shortcuts) now work with a remote desktop window in front.** Programs such as AnyDesk take the Windows key for themselves before MacroForge sees it, so Win+Shift+F23 arrived without its Win, was not remapped, and was missing from the Run log. MacroForge now puts itself first in line again after every window change.
+- Holding the stop key or the on/off shortcut acts once, not over and over.
+- Keys let go of on the lock screen or in an administrator prompt are no longer treated as still held.
+- Stopping macros while a remapped Ctrl, Alt, Shift or Win is held no longer leaves that modifier stuck for hotkeys.
+- Caps Lock is tracked correctly for snippets while its key is held, or used as a prefix (`CapsLock & J`).
+- Sequences whose second step has another modifier (`Ctrl+K, Shift+S`) work.
+- Double tap: another key between the two taps now cancels it (Ctrl+C, Ctrl+V is not "Ctrl twice").
+- Press-and-hold works for a modifier on its own, such as holding Right Ctrl. Ctrl+click no longer counts as tapping Ctrl alone.
+
 ## [1.1.1] - 2026-12-21
 
 ### Fixed
