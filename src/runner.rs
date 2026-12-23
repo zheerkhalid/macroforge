@@ -213,6 +213,17 @@ pub fn check_macro(m: &Macro) -> Vec<(Option<usize>, String)> {
     out
 }
 
+enum CopyError {
+    Run(RunError),
+    Text(String),
+}
+
+impl From<String> for CopyError {
+    fn from(e: String) -> CopyError {
+        CopyError::Text(e)
+    }
+}
+
 enum Flow {
     Normal,
     Break,
@@ -244,19 +255,55 @@ fn tap(b: &dyn Backend, key: Key, times: usize) -> Result<(), String> {
     b.send(&evs)
 }
 
-/// Puts text on the clipboard, pastes it with Ctrl+V and puts the old
-/// clipboard text back.
+/// Puts text on the clipboard, pastes it with Ctrl+V and puts back what was
+/// there before: text, a picture, copied files.
 pub fn paste_text(b: &dyn Backend, text: &str) -> Result<(), String> {
-    let old = b.clipboard_text();
-    b.set_clipboard_text(text)?;
+    let old = b.clipboard_save();
+    b.set_clipboard_passing(text)?;
+    let ours = b.clipboard_seq();
     b.sleep(40);
-    send_keys(b, "Ctrl+V")?;
+    let sent = send_keys(b, "Ctrl+V");
     // Give the app time to read the clipboard before it is restored.
     b.sleep(250);
-    match old {
-        Some(o) => b.set_clipboard_text(&o),
-        None => b.clear_clipboard(),
+    // Something new was copied meanwhile: that is what should stay.
+    let changed = b.clipboard_seq() != ours && b.clipboard_text().as_deref() != Some(text);
+    let restored = if changed { Ok(()) } else { b.clipboard_restore(&old) };
+    sent.and(restored)
+}
+
+/// Types text piece by piece, so that the stop key works in a long one.
+/// Returns false when it was stopped.
+pub fn type_stoppable(b: &dyn Backend, text: &str, cancel: &AtomicBool) -> Result<bool, String> {
+    let mut rest = text;
+    while !rest.is_empty() {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let mut end = rest.char_indices().nth(200).map_or(rest.len(), |(i, _)| i);
+        // "\r\n" is one Enter.
+        if rest[..end].ends_with('\r') && rest[end..].starts_with('\n') {
+            end += 1;
+        }
+        b.type_text(&rest[..end])?;
+        rest = &rest[end..];
     }
+    Ok(true)
+}
+
+/// Presses Ctrl+C and returns what was copied; `None` when nothing was.
+/// `wait` sleeps, and fails when the macro is stopped.
+pub fn copy_selection<E: From<String>>(b: &dyn Backend, mut wait: impl FnMut(u64) -> Result<(), E>) -> Result<Option<String>, E> {
+    let before = b.clipboard_seq();
+    send_keys(b, "Ctrl+C").map_err(E::from)?;
+    let mut waited = 0;
+    while b.clipboard_seq() == before {
+        if waited >= 1000 {
+            return Ok(None);
+        }
+        wait(20)?;
+        waited += 20;
+    }
+    Ok(Some(b.clipboard_text().unwrap_or_default()))
 }
 
 /// Types the text (or pastes it), then moves the caret back for `{cursor}`.
@@ -310,6 +357,19 @@ pub fn perform_expansion(b: &dyn Backend, lib: &Library, snippet: &Snippet, x: &
         },
     );
     let text = apply_case(&rendered.text, x.case);
+    let caret_moves = rendered.cursor_back.is_some();
+    if snippet.method == TypeMethod::Paste || caret_moves {
+        // The Shift of the last typed character may still be down: it would
+        // make Ctrl+Shift+V of the paste, or select instead of moving.
+        let mut waited = 0;
+        while b.modifiers_down() != 0 && waited < 300 {
+            b.sleep(15);
+            waited += 15;
+        }
+        if b.modifiers_down() != 0 {
+            b.release_modifiers();
+        }
+    }
     tap(b, Key::Vk(0x08), x.erase)?;
     let delimiter = x.delimiter.map(|c| c.to_string()).unwrap_or_default();
     let back = rendered
@@ -662,7 +722,15 @@ impl Runner {
                     )
                 };
                 self.prepare_input()?;
-                put_text(b.as_ref(), &rendered.text, *method, rendered.cursor_back.unwrap_or(0)).map_err(fail)?;
+                let back = rendered.cursor_back.unwrap_or(0);
+                if *method == TypeMethod::Type {
+                    if !type_stoppable(b.as_ref(), &rendered.text, &self.cancel).map_err(fail)? {
+                        return Err(RunError::Stopped);
+                    }
+                    tap(b.as_ref(), Key::Vk(0x25), back).map_err(fail)?;
+                } else {
+                    put_text(b.as_ref(), &rendered.text, *method, back).map_err(fail)?;
+                }
             }
             Step::SendKeys { keys } => {
                 self.prepare_input()?;
@@ -695,10 +763,9 @@ impl Runner {
                 wait,
                 output_var,
             } => {
-                let out = b
-                    .run(&self.render(command), *visible, *wait, &self.cancel)
-                    .map_err(fail)?;
+                let out = b.run(&self.render(command), *visible, *wait, &self.cancel);
                 self.check()?;
+                let out = out.map_err(fail)?;
                 if *wait && !output_var.is_empty() {
                     self.set_var(output_var, out.trim_end());
                 }
@@ -849,15 +916,13 @@ impl Runner {
                 }
                 ClipOp::CopySelection { var } => {
                     self.prepare_input()?;
-                    let before = b.clipboard_seq();
-                    send_keys(b.as_ref(), "Ctrl+C").map_err(fail)?;
-                    let mut waited = 0;
-                    while b.clipboard_seq() == before && waited < 1000 {
-                        self.sleep(20)?;
-                        waited += 20;
-                    }
+                    let copied = copy_selection(b.as_ref(), |ms| self.sleep(ms).map_err(CopyError::Run)).map_err(|e| match e {
+                        CopyError::Run(e) => e,
+                        CopyError::Text(e) => fail(e),
+                    })?;
+                    // Nothing selected: empty, not what was copied earlier.
                     if !var.is_empty() {
-                        let t = b.clipboard_text().unwrap_or_default();
+                        let t = copied.unwrap_or_default();
                         self.set_var(var, &t);
                     }
                 }
@@ -1415,5 +1480,25 @@ mod tests {
         });
         let problems = check_macro(&m);
         assert_eq!(problems.len(), 4, "{problems:?}");
+    }
+
+    #[test]
+    fn a_picture_on_the_clipboard_survives_a_paste() {
+        let fake = FakeBackend::new();
+        fake.state().clip_other = vec![(8, vec![1, 2, 3])];
+        paste_text(&fake, "hello").unwrap();
+        assert_eq!(fake.state().clip_other, vec![(8, vec![1, 2, 3])]);
+        assert_eq!(fake.state().clipboard, None);
+    }
+
+    #[test]
+    fn long_text_is_typed_in_pieces_and_can_be_stopped() {
+        let fake = FakeBackend::new();
+        let text = format!("{}\r\n{}", "é".repeat(199), "x".repeat(300));
+        assert!(type_stoppable(&fake, &text, &AtomicBool::new(false)).unwrap());
+        let typed: Vec<String> = fake.state().log.iter().filter_map(|l| l.strip_prefix("type:").map(String::from)).collect();
+        assert_eq!(typed.concat(), text);
+        assert!(typed.len() == 3 && typed[0].ends_with("\r\n"), "{}", typed.len());
+        assert!(!type_stoppable(&fake, &text, &AtomicBool::new(true)).unwrap());
     }
 }

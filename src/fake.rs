@@ -18,6 +18,8 @@ pub struct FakeState {
     /// Everything that happened, one line each ("type:Hello", "down:Ctrl", "open:notepad.exe").
     pub log: Vec<String>,
     pub clipboard: Option<String>,
+    /// Other things on the clipboard (a picture, files): format and data.
+    pub clip_other: Vec<(u32, Vec<u8>)>,
     pub clip_seq: u32,
     /// Front to back.
     pub windows: Vec<WinInfo>,
@@ -53,6 +55,7 @@ impl FakeBackend {
             st: Mutex::new(FakeState {
                 log: Vec::new(),
                 clipboard: None,
+                clip_other: Vec::new(),
                 clip_seq: 1,
                 windows: vec![WinInfo {
                     id: 1,
@@ -227,6 +230,7 @@ impl Backend for FakeBackend {
     fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
         let mut s = self.state();
         s.clipboard = Some(text.to_string());
+        s.clip_other.clear();
         s.clip_seq += 1;
         s.log.push(format!("clipboard:{text}"));
         Ok(())
@@ -238,6 +242,32 @@ impl Backend for FakeBackend {
         s.clip_seq += 1;
         s.log.push("clipboard-clear".into());
         Ok(())
+    }
+
+    fn clipboard_save(&self) -> crate::backend::ClipSave {
+        let s = self.state();
+        let text = s.clipboard.iter().map(|t| (13u32, t.clone().into_bytes()));
+        crate::backend::ClipSave(text.chain(s.clip_other.clone()).collect())
+    }
+
+    fn clipboard_restore(&self, saved: &crate::backend::ClipSave) -> Result<(), String> {
+        let mut s = self.state();
+        s.clipboard = None;
+        s.clip_other.clear();
+        for (f, d) in &saved.0 {
+            if *f == 13 {
+                s.clipboard = Some(String::from_utf8_lossy(d).into_owned());
+            } else {
+                s.clip_other.push((*f, d.clone()));
+            }
+        }
+        s.clip_seq += 1;
+        s.log.push("clipboard-restore".into());
+        Ok(())
+    }
+
+    fn set_clipboard_passing(&self, text: &str) -> Result<(), String> {
+        self.set_clipboard_text(text)
     }
 
     fn clipboard_seq(&self) -> u32 {

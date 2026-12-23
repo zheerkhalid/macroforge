@@ -176,7 +176,13 @@ fn build(ctx: &ScriptCtx) -> Engine {
         }};
     }
 
-    with!("type_text", |c, t: &str| c.b.type_text(t).map_err(|e| -> Box<EvalAltResult> { e.into() }));
+    with!("type_text", |c, t: &str| -> Res<()> {
+        if !crate::runner::type_stoppable(c.b.as_ref(), t, &c.cancel)? {
+            // Fails with the script's own "stopped" error.
+            wait(c, 1)?;
+        }
+        Ok(())
+    });
     with!("paste_text", |c, t: &str| paste_text(c.b.as_ref(), t).map_err(|e| -> Box<EvalAltResult> { e.into() }));
     with!("send_keys", |c, k: &str| send_keys(c.b.as_ref(), k).map_err(|e| -> Box<EvalAltResult> { e.into() }));
     with!("key_down", |c, k: &str| key_event(c, k, true));
@@ -185,14 +191,15 @@ fn build(ctx: &ScriptCtx) -> Engine {
     with!("clipboard", |c| c.b.clipboard_text().unwrap_or_default());
     with!("set_clipboard", |c, t: &str| c.b.set_clipboard_text(t).map_err(|e| -> Box<EvalAltResult> { e.into() }));
     with!("copy_selection", |c| -> Res<String> {
-        let before = c.b.clipboard_seq();
-        send_keys(c.b.as_ref(), "Ctrl+C")?;
-        let mut waited = 0;
-        while c.b.clipboard_seq() == before && waited < 1000 {
-            wait(c, 20)?;
-            waited += 20;
+        struct E(Box<EvalAltResult>);
+        impl From<String> for E {
+            fn from(e: String) -> E {
+                E(e.into())
+            }
         }
-        Ok(c.b.clipboard_text().unwrap_or_default())
+        crate::runner::copy_selection(c.b.as_ref(), |ms| wait(c, ms as i64).map_err(E))
+            .map(|t| t.unwrap_or_default())
+            .map_err(|e| e.0)
     });
     with!("open", |c, t: &str| c.b.open(t, "").map_err(|e| -> Box<EvalAltResult> { e.into() }));
     {

@@ -83,26 +83,49 @@ pub fn run_command(command: &str, visible: bool, wait: bool, cancel: &AtomicBool
     if !wait {
         return Ok(String::new());
     }
-    let reader = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+    // Stopping must end what the command started, too, not only cmd.exe.
+    let job = Job::around(&child);
+    type Output = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+    let reader = |pipe: Option<Box<dyn Read + Send>>| -> (std::thread::JoinHandle<()>, Output) {
+        let all = Output::default();
+        let to = all.clone();
+        let t = std::thread::spawn(move || {
+            let Some(mut p) = pipe else { return };
+            let mut buf = [0u8; 16 * 1024];
+            while let Ok(n) = p.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut v) = to.lock() {
+                    v.extend_from_slice(&buf[..n]);
+                }
             }
-            buf
-        })
+        });
+        (t, all)
     };
     let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     loop {
         if cancel.load(Ordering::SeqCst) {
+            if let Some(j) = &job {
+                j.end();
+            }
             let _ = child.kill();
+            let _ = child.wait();
             return Err("Stopped".into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let o = out.join().unwrap_or_default();
-                let e = err.join().unwrap_or_default();
+                // A program left running in the background keeps the pipes
+                // open: take what was printed and go on.
+                for _ in 0..40 {
+                    if out.0.is_finished() && err.0.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                let o = out.1.lock().map(|v| v.clone()).unwrap_or_default();
+                let e = err.1.lock().map(|v| v.clone()).unwrap_or_default();
                 let text = decode(&o);
                 if !status.success() && text.trim().is_empty() {
                     let msg = decode(&e).trim().to_string();
@@ -117,6 +140,34 @@ pub fn run_command(command: &str, visible: bool, wait: bool, cancel: &AtomicBool
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
             Err(e) => return Err(e.to_string()),
         }
+    }
+}
+
+/// A command and everything it starts.
+struct Job(windows::Win32::Foundation::HANDLE);
+
+impl Job {
+    fn around(child: &std::process::Child) -> Option<Job> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: the job handle is owned by the returned value.
+        unsafe {
+            let job = Job(CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?);
+            AssignProcessToJobObject(job.0, windows::Win32::Foundation::HANDLE(child.as_raw_handle())).ok()?;
+            Some(job)
+        }
+    }
+
+    fn end(&self) {
+        // SAFETY: our own job.
+        let _ = unsafe { windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: closes our own handle; what still runs in the job goes on.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
     }
 }
 
@@ -173,6 +224,18 @@ impl Backend for RealBackend {
 
     fn clear_clipboard(&self) -> Result<(), String> {
         clip::clear()
+    }
+
+    fn clipboard_save(&self) -> crate::backend::ClipSave {
+        super::clip::save()
+    }
+
+    fn clipboard_restore(&self, saved: &crate::backend::ClipSave) -> Result<(), String> {
+        super::clip::restore(saved)
+    }
+
+    fn set_clipboard_passing(&self, text: &str) -> Result<(), String> {
+        super::clip::set_passing(text)
     }
 
     fn clipboard_seq(&self) -> u32 {

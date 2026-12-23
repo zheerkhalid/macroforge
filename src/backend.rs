@@ -163,6 +163,10 @@ pub fn snap_rect(area: Rect, snap: Snap) -> Rect {
     }
 }
 
+/// What was on the clipboard (text, pictures, files...), to put it back.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct ClipSave(pub Vec<(u32, Vec<u8>)>);
+
 pub trait Backend: Send + Sync {
     /// Presses / releases keys, mouse buttons and wheel notches, in order.
     fn send(&self, events: &[Event]) -> Result<(), String>;
@@ -178,6 +182,13 @@ pub trait Backend: Send + Sync {
     fn clipboard_text(&self) -> Option<String>;
     fn set_clipboard_text(&self, text: &str) -> Result<(), String>;
     fn clear_clipboard(&self) -> Result<(), String>;
+    /// Everything on the clipboard, for [`Backend::clipboard_restore`].
+    fn clipboard_save(&self) -> ClipSave;
+    /// Puts it back, without adding it to the clipboard history again.
+    fn clipboard_restore(&self, saved: &ClipSave) -> Result<(), String>;
+    /// Text that is on the clipboard only to be pasted at once: kept out of
+    /// the clipboard history and clipboard managers.
+    fn set_clipboard_passing(&self, text: &str) -> Result<(), String>;
     /// Changes whenever the clipboard changes.
     fn clipboard_seq(&self) -> u32;
 
